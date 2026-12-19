@@ -9,75 +9,50 @@
  * Pure ESM, zero window globals, zero explicit `any`.
  */
 
-export const SWITCH2_VENDOR_ID = 0x057e;
-export const SWITCH2_PRODUCT_IDS: readonly number[] = [0x2069];
-export const SWITCH2_FILTERS = SWITCH2_PRODUCT_IDS.map((productId) => ({ vendorId: SWITCH2_VENDOR_ID, productId }));
+import {
+  claimHint,
+  DEFAULT_WRITE_TIMEOUT_MS,
+  failureText,
+  findEndpoints,
+  isPro2Gamepad,
+  isSwitch2Pro,
+  replyThenGap,
+  runBoundedUsb,
+  SWITCH2_COMMANDS,
+  SWITCH2_CONFIGURATION,
+  SWITCH2_FILTERS,
+  SWITCH2_INTERFACE,
+  SWITCH2_PRODUCT_IDS,
+  SWITCH2_VENDOR_ID,
+  type UsbConfiguration,
+  type UsbDevice,
+  type UsbEndpoint,
+  type UsbEndpoints,
+  type UsbTransferInResult,
+  type WaitCancelHook,
+} from './switch2-usb-protocol.ts';
 
-const CONFIGURATION = 1;
-const INTERFACE = 1; // vendor-specific (class 255); interface 0 is HID and stays with the OS
+export {
+  claimHint,
+  failureText,
+  findEndpoints,
+  isPro2Gamepad,
+  isSwitch2Pro,
+  replyThenGap,
+  SWITCH2_COMMANDS,
+  SWITCH2_FILTERS,
+  SWITCH2_PRODUCT_IDS,
+  SWITCH2_VENDOR_ID,
+  type UsbConfiguration,
+  type UsbDevice,
+  type UsbEndpoint,
+  type UsbEndpoints,
+  type UsbTransferInResult,
+  type WaitCancelHook,
+};
 
-/** Handshake commands, sent in order. */
-export const SWITCH2_COMMANDS: readonly Uint8Array[] = [
-  [0x03, 0x91, 0x00, 0x0d, 0x00, 0x08, 0x00, 0x00, 0x01, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff],
-  [0x07, 0x91, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00],
-  [0x16, 0x91, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00],
-  [
-    0x15, 0x91, 0x00, 0x01, 0x00, 0x0e, 0x00, 0x00, 0x00, 0x02, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-    0xff, 0xff, 0xff,
-  ],
-  [
-    0x15, 0x91, 0x00, 0x02, 0x00, 0x11, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-    0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-  ],
-  [0x15, 0x91, 0x00, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00],
-  [0x09, 0x91, 0x00, 0x07, 0x00, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
-  [0x0c, 0x91, 0x00, 0x02, 0x00, 0x04, 0x00, 0x00, 0x27, 0x00, 0x00, 0x00],
-  [0x11, 0x91, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00],
-  [
-    0x0a, 0x91, 0x00, 0x08, 0x00, 0x14, 0x00, 0x00, 0x01, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x35, 0x00,
-    0x46, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-  ],
-  [0x0c, 0x91, 0x00, 0x04, 0x00, 0x04, 0x00, 0x00, 0x27, 0x00, 0x00, 0x00],
-  [0x03, 0x91, 0x00, 0x0a, 0x00, 0x04, 0x00, 0x00, 0x09, 0x00, 0x00, 0x00],
-  [0x10, 0x91, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00],
-  [0x01, 0x91, 0x00, 0x0c, 0x00, 0x00, 0x00, 0x00],
-  [0x03, 0x91, 0x00, 0x01, 0x00, 0x00, 0x00],
-  [0x0a, 0x91, 0x00, 0x02, 0x00, 0x04, 0x00, 0x00, 0x03, 0x00, 0x00],
-  [0x09, 0x91, 0x00, 0x07, 0x00, 0x08, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
-].map((bytes) => new Uint8Array(bytes));
-
-export interface UsbEndpoint {
-  readonly endpointNumber: number;
-  readonly type: string;
-  readonly direction: string;
-}
-
-export interface UsbConfiguration {
-  readonly interfaces: readonly {
-    readonly interfaceNumber: number;
-    readonly alternates: readonly { readonly endpoints: readonly UsbEndpoint[] }[];
-  }[];
-}
-
-export interface UsbTransferInResult {
-  readonly status?: string;
-  readonly data?: DataView | null;
-}
-
-export interface UsbDevice {
-  readonly vendorId: number;
-  readonly productId: number;
-  readonly opened: boolean;
-  readonly configuration: UsbConfiguration | null;
-  open(): Promise<void>;
-  selectConfiguration(value: number): Promise<void>;
-  claimInterface(value: number): Promise<void>;
-  transferOut(endpoint: number, data: Uint8Array): Promise<{ readonly status: string }>;
-  transferIn(endpoint: number, length: number): Promise<UsbTransferInResult>;
-  clearHalt(direction: 'out', endpoint: number): Promise<void>;
-  releaseInterface(value: number): Promise<void>;
-  close(): Promise<void>;
-}
+export const SWITCH2_ENABLED_STATUS = 'Switch 2 controller enabled — press any button.';
+export const SWITCH2_READY_STATUS = 'Switch 2 controller ready.';
 
 export interface Switch2State {
   readonly supported: boolean;
@@ -95,6 +70,8 @@ export interface Switch2Usb {
   readonly enable: (device: UsbDevice, opts?: EnableOptions) => Promise<boolean>;
   readonly isSupported: () => boolean;
   readonly connect: () => Promise<void>;
+  readonly noteGamepadReady: () => void;
+  readonly noteGamepadDisconnected: () => void;
   readonly getState: () => Switch2State;
   readonly subscribe: (listener: (state: Switch2State) => void) => () => void;
   readonly dispose: () => void;
@@ -109,6 +86,7 @@ export interface Switch2Control {
 
 export interface ListedGamepad {
   readonly id: string;
+  readonly connected?: boolean | undefined;
 }
 
 export interface UsbConnectionEvent {
@@ -124,9 +102,10 @@ export interface WebUsbLike {
 
 export interface Switch2DocumentLike {
   readonly readyState: string;
+  readonly visibilityState?: string | undefined;
   getElementById(id: string): Switch2Control | null;
-  addEventListener(type: 'DOMContentLoaded', listener: () => void): void;
-  removeEventListener?(type: 'DOMContentLoaded', listener: () => void): void;
+  addEventListener(type: 'DOMContentLoaded' | 'visibilitychange', listener: () => void): void;
+  removeEventListener?(type: 'DOMContentLoaded' | 'visibilitychange', listener: () => void): void;
 }
 
 export interface Switch2Host {
@@ -145,85 +124,6 @@ export interface Switch2Host {
   readonly removeEventListener?:
     | ((type: 'gamepadconnected', listener: (event: { readonly gamepad: ListedGamepad | null }) => void) => void)
     | undefined;
-}
-
-const CLAIM_HINT =
-  'Another app may be using the controller — quit it and replug. On Windows the WinUSB driver may be needed, and on Linux a udev rule.';
-const CLAIM_ERRORS: readonly string[] = ['SecurityError', 'NetworkError', 'InvalidStateError'];
-
-export function isSwitch2Pro(device: { readonly vendorId: number; readonly productId: number }): boolean {
-  return device.vendorId === SWITCH2_VENDOR_ID && SWITCH2_PRODUCT_IDS.includes(device.productId);
-}
-
-export interface UsbEndpoints {
-  readonly out: number;
-  readonly in: number | undefined;
-}
-
-export function findEndpoints(configuration: UsbConfiguration | null | undefined): UsbEndpoints {
-  const iface = configuration?.interfaces.find((i) => i.interfaceNumber === INTERFACE);
-  if (!iface) throw new Error(`USB interface ${INTERFACE} not found`);
-  const endpoints = iface.alternates[0]?.endpoints ?? [];
-  const out = endpoints.find((e) => e.type === 'bulk' && e.direction === 'out');
-  const inbound = endpoints.find((e) => e.type === 'bulk' && e.direction === 'in');
-  if (!out) throw new Error(`USB interface ${INTERFACE} has no bulk OUT endpoint`);
-  return { out: out.endpointNumber, in: inbound?.endpointNumber };
-}
-
-export function claimHint(errorName: string): string {
-  return CLAIM_ERRORS.includes(errorName) ? CLAIM_HINT : '';
-}
-
-export function failureText(errorName: string, message: string, hint: string): string {
-  return `Switch 2 controller: ${errorName}: ${message}${hint ? ` ${hint}` : ''}`;
-}
-
-export function isPro2Gamepad(gamepad: { readonly id: string } | null | undefined): boolean {
-  return Boolean(gamepad && /057e/i.test(gamepad.id) && /2069/.test(gamepad.id));
-}
-
-export interface WaitCancelHook {
-  track(timer: ReturnType<typeof globalThis.setTimeout>, resolve: () => void): () => void;
-}
-
-const DEFAULT_WRITE_TIMEOUT_MS = 1000;
-
-const waitMs = (ms: number, hook?: WaitCancelHook): Promise<void> =>
-  new Promise((resolve) => {
-    let untrack: (() => void) | undefined;
-    const timer = globalThis.setTimeout(() => {
-      untrack?.();
-      resolve();
-    }, ms);
-    untrack = hook?.track(timer, resolve);
-  });
-function runBoundedUsb<T>(op: Promise<T>, ms: number, label: string, hook?: WaitCancelHook): Promise<T> {
-  void op.catch(() => undefined);
-  let timer: ReturnType<typeof globalThis.setTimeout> | undefined;
-  let untrack: (() => void) | undefined;
-  const deadline = new Promise<T>((_, reject) => {
-    const abort = (msg: string): void => {
-      untrack?.();
-      reject(new DOMException(msg, 'TimeoutError'));
-    };
-    timer = globalThis.setTimeout(() => abort(`${label} timed out after ${ms}ms`), ms);
-    untrack = hook?.track(timer, () => abort('disposed'));
-  });
-  return Promise.race([op, deadline]).finally(() => {
-    untrack?.();
-    if (timer !== undefined) globalThis.clearTimeout(timer);
-  });
-}
-export async function replyThenGap(
-  device: Pick<UsbDevice, 'transferIn'>,
-  inbound: number | undefined,
-  replyTimeoutMs: number,
-  gapMs: number,
-  hook?: WaitCancelHook,
-): Promise<void> {
-  if (inbound !== undefined)
-    await runBoundedUsb(device.transferIn(inbound, 64), replyTimeoutMs, 'transferIn', hook).catch(() => undefined);
-  await waitMs(gapMs, hook);
 }
 
 function defaultHost(): Switch2Host {
@@ -276,10 +176,12 @@ export function startSwitch2Usb(host: Switch2Host = defaultHost()): Switch2Usb {
     },
   };
   let disposed = false;
+  let rechecking = false;
   let statusText = '';
   let connectVisible = false;
   let boundConnectBtn: Switch2Control | null = null;
   let boundUsb: WebUsbLike | null = null;
+  let boundVisibilityDoc: Switch2DocumentLike | null = null;
 
   const info = (message: string): void => {
     (host.console ?? console).info(message);
@@ -299,22 +201,30 @@ export function startSwitch2Usb(host: Switch2Host = defaultHost()): Switch2Usb {
     for (const listener of subscribers) listener(snap);
   };
 
-  const setStatus = (text: string): void => {
-    if (disposed) return;
+  const applyStatus = (text: string): void => {
     statusText = text;
     const el = byId('switch2-status');
     if (el) {
       el.textContent = text;
       el.hidden = !text;
     }
+  };
+
+  const applyConnectVisible = (visible: boolean): void => {
+    connectVisible = visible;
+    const el = byId('switch2-connect-btn');
+    if (el) el.hidden = !visible;
+  };
+
+  const setStatus = (text: string): void => {
+    if (disposed) return;
+    applyStatus(text);
     emitState();
   };
 
   const setConnectVisible = (visible: boolean): void => {
     if (disposed) return;
-    connectVisible = visible;
-    const el = byId('switch2-connect-btn');
-    if (el) el.hidden = !visible;
+    applyConnectVisible(visible);
     emitState();
   };
 
@@ -325,16 +235,46 @@ export function startSwitch2Usb(host: Switch2Host = defaultHost()): Switch2Usb {
 
   const pads = (): ArrayLike<ListedGamepad | null> => host.getGamepads?.() ?? host.navigator?.getGamepads?.() ?? [];
 
-  const onGamepadConnected = (e: { readonly gamepad: ListedGamepad | null }): void => {
-    if (disposed || !isPro2Gamepad(e.gamepad)) return;
+  const hasPro2Gamepad = (): boolean => {
+    try {
+      return Array.from(pads()).some((gp) => Boolean(gp && gp.connected !== false && isPro2Gamepad(gp)));
+    } catch {
+      return false;
+    }
+  };
+
+  const setReady = (): void => {
     host.removeEventListener?.('gamepadconnected', onGamepadConnected);
-    setStatus('Switch 2 controller ready.');
+    applyStatus(SWITCH2_READY_STATUS);
+    applyConnectVisible(false);
+    emitState();
+  };
+
+  const noteGamepadReady = (): void => {
+    if (disposed) return;
+    host.removeEventListener?.('gamepadconnected', onGamepadConnected);
+    const shouldUpdateStatus = statusText !== SWITCH2_READY_STATUS && (statusText.length > 0 || connectVisible);
+    if (!shouldUpdateStatus && !connectVisible) return;
+    setReady();
+  };
+
+  const noteGamepadDisconnected = (): void => {
+    if (disposed || statusText !== SWITCH2_READY_STATUS || hasPro2Gamepad()) return;
+    host.removeEventListener?.('gamepadconnected', onGamepadConnected);
+    applyStatus('');
+    applyConnectVisible(true);
+    emitState();
+  };
+
+  const onGamepadConnected = (e: { readonly gamepad: ListedGamepad | null }): void => {
+    if (disposed || !e.gamepad || e.gamepad.connected === false || !isPro2Gamepad(e.gamepad)) return;
+    setReady();
   };
 
   const awaitGamepad = (): void => {
     if (disposed || typeof host.addEventListener !== 'function') return;
-    if (Array.from(pads()).some(isPro2Gamepad)) {
-      setStatus('Switch 2 controller ready.');
+    if (hasPro2Gamepad()) {
+      setReady();
       return;
     }
     host.addEventListener('gamepadconnected', onGamepadConnected);
@@ -347,7 +287,7 @@ export function startSwitch2Usb(host: Switch2Host = defaultHost()): Switch2Usb {
       runBoundedUsb(op, cleanMs, label).catch((t) =>
         info(`[switch2-usb] ${label}: ${errLabel(t instanceof Error ? t : String(t))}`),
       );
-    if (claimed) await ignore(device.releaseInterface(INTERFACE), 'releaseInterface');
+    if (claimed) await ignore(device.releaseInterface(SWITCH2_INTERFACE), 'releaseInterface');
     await ignore(device.close(), 'close');
   };
 
@@ -361,11 +301,16 @@ export function startSwitch2Usb(host: Switch2Host = defaultHost()): Switch2Usb {
       if (!device.opened) await runBoundedUsb(device.open(), writeTimeoutMs, 'open', waitHook);
       if (disposed) return false;
       if (device.configuration === null) {
-        await runBoundedUsb(device.selectConfiguration(CONFIGURATION), writeTimeoutMs, 'selectConfiguration', waitHook);
+        await runBoundedUsb(
+          device.selectConfiguration(SWITCH2_CONFIGURATION),
+          writeTimeoutMs,
+          'selectConfiguration',
+          waitHook,
+        );
       }
       if (disposed) return false;
       const endpoints = findEndpoints(device.configuration);
-      await runBoundedUsb(device.claimInterface(INTERFACE), writeTimeoutMs, 'claimInterface', waitHook);
+      await runBoundedUsb(device.claimInterface(SWITCH2_INTERFACE), writeTimeoutMs, 'claimInterface', waitHook);
       claimed = true;
       if (disposed) return false;
       for (const [n, command] of SWITCH2_COMMANDS.entries()) {
@@ -387,8 +332,14 @@ export function startSwitch2Usb(host: Switch2Host = defaultHost()): Switch2Usb {
       }
       if (disposed) return false;
       info('[switch2-usb] handshake sent');
-      setStatus('Switch 2 controller enabled — press any button.');
-      awaitGamepad();
+      if (hasPro2Gamepad()) {
+        setReady();
+      } else {
+        applyStatus(SWITCH2_ENABLED_STATUS);
+        applyConnectVisible(false);
+        emitState();
+        awaitGamepad();
+      }
       return true;
     } catch (thrown) {
       if (disposed) return false;
@@ -435,7 +386,33 @@ export function startSwitch2Usb(host: Switch2Host = defaultHost()): Switch2Usb {
     if (!disposed && isSwitch2Pro(e.device)) void enableAndSync(e.device);
   };
   const onUsbDisconnect = (e: UsbConnectionEvent): void => {
-    if (!disposed && isSwitch2Pro(e.device)) setStatus('');
+    if (!disposed && isSwitch2Pro(e.device)) {
+      host.removeEventListener?.('gamepadconnected', onGamepadConnected);
+      applyStatus('');
+      applyConnectVisible(true);
+      emitState();
+    }
+  };
+
+  const recheckGranted = async (): Promise<void> => {
+    const usb = boundUsb;
+    if (!usb || disposed || rechecking || inFlight.size > 0 || hasPro2Gamepad()) return;
+    if (statusText === SWITCH2_ENABLED_STATUS || statusText === SWITCH2_READY_STATUS) return;
+    rechecking = true;
+    try {
+      const granted = (await usb.getDevices()).filter(isSwitch2Pro);
+      if (disposed) return;
+      for (const device of granted) void enableAndSync(device);
+    } catch (thrown) {
+      const err = thrown instanceof Error ? thrown : new Error(String(thrown));
+      info(`[switch2-usb] getDevices: ${err.name}: ${err.message}`);
+    } finally {
+      rechecking = false;
+    }
+  };
+
+  const onVisibilityChange = (): void => {
+    if (host.document?.visibilityState === 'visible') void recheckGranted();
   };
 
   const start = async (usb: WebUsbLike): Promise<void> => {
@@ -445,6 +422,10 @@ export function startSwitch2Usb(host: Switch2Host = defaultHost()): Switch2Usb {
     boundConnectBtn?.addEventListener('click', onConnectClick);
     usb.addEventListener('connect', onUsbConnect);
     usb.addEventListener('disconnect', onUsbDisconnect);
+    if (host.document) {
+      boundVisibilityDoc = host.document;
+      boundVisibilityDoc.addEventListener('visibilitychange', onVisibilityChange);
+    }
     let granted: readonly UsbDevice[] = [];
     try {
       granted = (await usb.getDevices()).filter(isSwitch2Pro);
@@ -453,7 +434,10 @@ export function startSwitch2Usb(host: Switch2Host = defaultHost()): Switch2Usb {
       info(`[switch2-usb] getDevices: ${err.name}: ${err.message}`);
     }
     if (disposed) return;
-    setConnectVisible(granted.length === 0);
+    if (granted.length > 0) setConnectVisible(false);
+    else if (inFlight.size === 0 && statusText !== SWITCH2_ENABLED_STATUS && statusText !== SWITCH2_READY_STATUS) {
+      setConnectVisible(true);
+    }
     for (const device of granted) void enableAndSync(device);
   };
 
@@ -472,6 +456,8 @@ export function startSwitch2Usb(host: Switch2Host = defaultHost()): Switch2Usb {
     enable,
     isSupported,
     connect,
+    noteGamepadReady,
+    noteGamepadDisconnected,
     getState,
     subscribe(listener: (state: Switch2State) => void): () => void {
       subscribers.add(listener);
@@ -489,6 +475,7 @@ export function startSwitch2Usb(host: Switch2Host = defaultHost()): Switch2Usb {
       }
       pendingWaits.clear();
       host.document?.removeEventListener?.('DOMContentLoaded', startWhenSupported);
+      boundVisibilityDoc?.removeEventListener?.('visibilitychange', onVisibilityChange);
       boundConnectBtn?.removeEventListener?.('click', onConnectClick);
       boundUsb?.removeEventListener?.('connect', onUsbConnect);
       boundUsb?.removeEventListener?.('disconnect', onUsbDisconnect);

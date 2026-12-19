@@ -11,8 +11,10 @@ import {
   replyThenGap,
   startSwitch2Usb,
   SWITCH2_COMMANDS,
+  SWITCH2_ENABLED_STATUS,
   SWITCH2_FILTERS,
   SWITCH2_PRODUCT_IDS,
+  SWITCH2_READY_STATUS,
   SWITCH2_VENDOR_ID,
   type ListedGamepad,
   type Switch2Control,
@@ -245,10 +247,12 @@ test('startSwitch2Usb wires DOM controls, auto-enables granted devices, handles 
   assert.ok(String(statusEl.textContent).includes('Another app may be using the controller'));
   assert.equal(connectBtn.hidden, false);
 
-  // Disconnect clears status.
+  // Disconnect clears status, removes gamepadconnected listener, and restores Connect button.
   for (const fn of usbListeners.get('disconnect') ?? []) fn({ device: grantedMock.device });
   assert.equal(statusEl.textContent, '');
   assert.equal(statusEl.hidden, true);
+  assert.equal(connectBtn.hidden, false);
+  assert.equal(padListeners.size, 0);
 
   // Click Connect -> NotFoundError reports 'No controller selected.'
   for (const fn of clickListeners.slice()) fn();
@@ -416,10 +420,226 @@ test('Switch2Usb handles readyState=loading, unsupported browser, immediate Pro2
   assert.ok(abortHang.ops.includes('close'));
 });
 
-test('web/input/switch2-usb.ts satisfies v2 CSP and zero-window-global hygiene', () => {
-  const src = readFileSync(new URL('../../web/input/switch2-usb.ts', import.meta.url), 'utf8');
-  assert.equal(/\bwindow\./.test(src), false);
-  assert.equal(/\binnerHTML\b/.test(src), false);
-  assert.equal(/\.style\./.test(src), false);
-  assert.equal(/(?::\s*any\b|\bas\s+any\b|<any>)/.test(src), false);
+test('Switch2Usb noteGamepadReady and visibilitychange auto-retry previously granted controllers', async (t) => {
+  const statusEl: Switch2Control = { textContent: '', hidden: true, addEventListener: () => {} };
+  const connectBtn: Switch2Control = { textContent: 'Connect Switch 2 Pro', hidden: true, addEventListener: () => {} };
+  const visListeners = new Set<() => void>();
+  const padListeners = new Set<(ev: { readonly gamepad: ListedGamepad | null }) => void>();
+  let visibilityState = 'hidden';
+  let getDevicesCalls = 0;
+  let requestDeviceCalls = 0;
+  let failClaim = true;
+  let listedPads: ListedGamepad[] = [];
+
+  const mock = createMockUsbDevice();
+  const device: UsbDevice = {
+    ...mock.device,
+    async claimInterface(val: number) {
+      mock.ops.push(`claimInterface:${val}`);
+      if (failClaim) throw new DOMException('Claim blocked', 'SecurityError');
+    },
+  };
+
+  const host: Switch2Host = {
+    navigator: {
+      usb: {
+        requestDevice: async () => {
+          requestDeviceCalls += 1;
+          return device;
+        },
+        getDevices: async () => {
+          getDevicesCalls += 1;
+          return [device];
+        },
+        addEventListener: () => {},
+      },
+      getGamepads: () => listedPads,
+    },
+    document: {
+      readyState: 'complete',
+      get visibilityState() {
+        return visibilityState;
+      },
+      getElementById: (id) =>
+        id === PLAY_IDS.switch2Status ? statusEl : id === PLAY_IDS.switch2ConnectBtn ? connectBtn : null,
+      addEventListener: (type, fn) => {
+        if (type === 'visibilitychange') visListeners.add(fn);
+      },
+      removeEventListener: (type, fn) => {
+        if (type === 'visibilitychange') visListeners.delete(fn);
+      },
+    },
+    addEventListener: (_t, fn) => void padListeners.add(fn),
+    removeEventListener: (_t, fn) => void padListeners.delete(fn),
+    console: { info: () => {} },
+  };
+
+  const api = startSwitch2Usb(host);
+  t.after(() => api.dispose());
+  const events: string[] = [];
+  api.subscribe((s) => events.push(`${s.connectVisible}:${s.status}`));
+
+  const flushMicrotasks = async (): Promise<void> => {
+    await new Promise((r) => setTimeout(r, 0));
+    await new Promise((r) => setTimeout(r, 0));
+  };
+  const waitUntil = async (cond: () => boolean, ms = 3000): Promise<void> => {
+    const deadline = Date.now() + ms;
+    while (!cond() && Date.now() < deadline) await new Promise((r) => setTimeout(r, 15));
+    assert.equal(cond(), true, 'Timed out waiting for Switch 2 condition');
+  };
+
+  // Initial auto-wake fails with SecurityError -> retry pill shown.
+  await waitUntil(() => String(statusEl.textContent).includes('Another app may be using the controller'));
+  assert.equal(getDevicesCalls, 1);
+  assert.equal(connectBtn.hidden, false);
+  assert.equal(visListeners.size, 1);
+
+  // Returning while hidden does NOT retry.
+  for (const fn of visListeners) fn();
+  await flushMicrotasks();
+  assert.equal(getDevicesCalls, 1);
+
+  // Returning while visible retries granted device WITHOUT calling requestDevice.
+  failClaim = false;
+  visibilityState = 'visible';
+  for (const fn of visListeners) fn();
+  await waitUntil(() => statusEl.textContent === SWITCH2_ENABLED_STATUS);
+  assert.equal(mock.sent.length, 17);
+  assert.equal(getDevicesCalls, 2);
+  assert.equal(requestDeviceCalls, 0);
+  assert.equal(connectBtn.hidden, true);
+
+  // Once enabled, visibilitychange skips redundant getDevices().
+  for (const fn of visListeners) fn();
+  await flushMicrotasks();
+  assert.equal(getDevicesCalls, 2);
+
+  // noteGamepadReady transitions to ready once, clears gamepadconnected listener, and is idempotent.
+  const countBefore = events.length;
+  api.noteGamepadReady();
+  assert.equal(statusEl.textContent, SWITCH2_READY_STATUS);
+  assert.equal(connectBtn.hidden, true);
+  assert.equal(padListeners.size, 0);
+  const countAfter = events.length;
+  assert.equal(countAfter, countBefore + 1);
+  api.noteGamepadReady();
+  assert.equal(events.length, countAfter);
+
+  // While Pro2 gamepad is still listed, noteGamepadDisconnected is a no-op and visibilitychange skips retry.
+  listedPads = [{ id: 'Switch 2 Pro (Vendor: 057e Product: 2069)' }];
+  api.noteGamepadDisconnected();
+  assert.equal(statusEl.textContent, SWITCH2_READY_STATUS);
+  assert.equal(connectBtn.hidden, true);
+  for (const fn of visListeners) fn();
+  await flushMicrotasks();
+  assert.equal(getDevicesCalls, 2);
+
+  // Disconnected Pro2 entry (connected: false) is treated as absent -> clears stale ready status and retries.
+  listedPads = [{ id: 'Switch 2 Pro (Vendor: 057e Product: 2069)', connected: false }];
+  api.noteGamepadDisconnected();
+  assert.equal(statusEl.textContent, '');
+  assert.equal(connectBtn.hidden, false);
+  for (const fn of visListeners) fn();
+  await waitUntil(() => getDevicesCalls === 3 && statusEl.textContent === SWITCH2_ENABLED_STATUS);
+
+  api.dispose();
+  assert.equal(visListeners.size, 0);
+});
+
+test('Switch2Usb skips visibilitychange while enable() is in flight and aborts pending recheck on dispose()', async (t) => {
+  const visListeners = new Set<() => void>();
+  const resolvers: ((devices: readonly UsbDevice[]) => void)[] = [];
+  let getDevicesCalls = 0;
+  const mock = createMockUsbDevice();
+  const host: Switch2Host = {
+    navigator: {
+      usb: {
+        requestDevice: async () => mock.device,
+        getDevices: () => {
+          getDevicesCalls += 1;
+          if (getDevicesCalls === 1) return Promise.resolve([]);
+          return new Promise((resolve) => void resolvers.push(resolve));
+        },
+        addEventListener: () => {},
+      },
+      getGamepads: () => [],
+    },
+    document: {
+      readyState: 'complete',
+      visibilityState: 'visible',
+      getElementById: () => null,
+      addEventListener: (type, fn) => {
+        if (type === 'visibilitychange') visListeners.add(fn);
+      },
+      removeEventListener: (type, fn) => {
+        if (type === 'visibilitychange') visListeners.delete(fn);
+      },
+    },
+    console: { info: () => {} },
+  };
+  const api = startSwitch2Usb(host);
+  t.after(() => api.dispose());
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(getDevicesCalls, 1);
+
+  // Trigger in-flight enable() with a long gap; visibilitychange must skip while inFlight.size > 0.
+  const hangEnable = api.enable(mock.device, { replyTimeoutMs: 5, gapMs: 5000 });
+  for (const fn of visListeners) fn();
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(getDevicesCalls, 1);
+  api.dispose();
+  assert.equal(await hangEnable, false);
+
+  // Dispose while recheckGranted's getDevices() is pending -> must not call enable() when it resolves.
+  const lateMock = createMockUsbDevice();
+  const pendingResolvers: ((devices: readonly UsbDevice[]) => void)[] = [];
+  const vis2 = new Set<() => void>();
+  let calls2 = 0;
+  const api2 = startSwitch2Usb({
+    navigator: {
+      usb: {
+        requestDevice: async () => lateMock.device,
+        getDevices: () => {
+          calls2 += 1;
+          if (calls2 === 1) return Promise.resolve([]);
+          return new Promise((resolve) => void pendingResolvers.push(resolve));
+        },
+        addEventListener: () => {},
+      },
+      getGamepads: () => [],
+    },
+    document: {
+      readyState: 'complete',
+      visibilityState: 'visible',
+      getElementById: () => null,
+      addEventListener: (type, fn) => {
+        if (type === 'visibilitychange') vis2.add(fn);
+      },
+      removeEventListener: (type, fn) => {
+        if (type === 'visibilitychange') vis2.delete(fn);
+      },
+    },
+    console: { info: () => {} },
+  });
+  t.after(() => api2.dispose());
+  await new Promise((r) => setTimeout(r, 0));
+  for (const fn of vis2) fn();
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(pendingResolvers.length, 1);
+  api2.dispose();
+  assert.equal(vis2.size, 0);
+  for (const resolve of pendingResolvers) resolve([lateMock.device]);
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(lateMock.sent.length, 0);
+});
+
+test('web/input/switch2-usb.ts and protocol helper satisfy v2 CSP and zero-window-global hygiene', () => {
+  for (const rel of ['../../web/input/switch2-usb.ts', '../../web/input/switch2-usb-protocol.ts']) {
+    const src = readFileSync(new URL(rel, import.meta.url), 'utf8');
+    assert.equal(/\bwindow\./.test(src), false, `${rel}: forbidden window.`);
+    assert.equal(/\binnerHTML\b/.test(src), false, `${rel}: forbidden innerHTML`);
+    assert.equal(/\.style\./.test(src), false, `${rel}: forbidden .style.`);
+    assert.equal(/(?::\s*any\b|\bas\s+any\b|<any>)/.test(src), false, `${rel}: forbidden explicit any`);
+  }
 });
