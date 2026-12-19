@@ -324,7 +324,9 @@ int main(int argc, char **argv) {
                 double logits[KN_NEURAL_ACTIONS], ml = -1e30, pr[KN_NEURAL_ACTIONS], ps = 0.0;
                 for (int a = 0; a < KN_NEURAL_ACTIONS; ++a) {
                     double z = net.b2[a]; for (int h = 0; h < KN_NEURAL_HIDDEN; ++h) z += net.w2[a][h] * ha[h];
-                    if (a == RL_ACTION) z += margin; logits[a] = z; if (z > ml) ml = z;
+                    if (a == RL_ACTION) z += margin;
+                    logits[a] = z;
+                    if (z > ml) ml = z;
                 }
                 for (int a = 0; a < KN_NEURAL_ACTIONS; ++a) { pr[a] = exp(logits[a] - ml); ps += pr[a]; }
                 double sw = (double)s->cost * (s->rl_ok ? wrong_alpha : 1.0) * inv_b, dh[KN_NEURAL_HIDDEN] = {0};
@@ -333,7 +335,8 @@ int main(int argc, char **argv) {
                     for (int h = 0; h < KN_NEURAL_HIDDEN; ++h) { grad.w2[a][h] += dl * ha[h]; dh[h] += dl * net.w2[a][h]; }
                 }
                 for (int h = 0; h < KN_NEURAL_HIDDEN; ++h) {
-                    if (hp[h] <= 0.0 || hp[h] >= 2.0) continue; grad.b1[h] += dh[h];
+                    if (hp[h] <= 0.0 || hp[h] >= 2.0) continue;
+                    grad.b1[h] += dh[h];
                     for (int j = 0; j < KN_NEURAL_FEATURES; ++j) grad.w1[h][j] += dh[h] * x[j];
                 }
             }
