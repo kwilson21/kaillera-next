@@ -1,6 +1,7 @@
 import type { N64Input } from '../../shared/protocol/wire-codec.ts';
 import type { RoomView } from '../../shared/protocol/room-schemas.ts';
 import type { NativePause } from '../../shared/roms/native-pause.ts';
+import type { GameplayQualitySummary } from '../netcode/gameplay-quality.ts';
 import type { TransportAdapter } from '../netcode/transport-iface.ts';
 import type { VgpInputSink } from '../ui/virtual-gamepad/vgp-view.ts';
 import type { LiveInputOptions } from './controls.ts';
@@ -17,6 +18,7 @@ export interface LiveEmulatorStats {
   readonly frame: number;
   readonly rollbacks: number;
   readonly predictions?: number | undefined;
+  readonly gameplayQuality?: GameplayQualitySummary | undefined;
 }
 
 export interface LiveEmulatorOptions {

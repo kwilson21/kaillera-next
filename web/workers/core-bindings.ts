@@ -41,6 +41,7 @@ export interface WasmCoreModule extends AudioCoreView {
   _kn_host_rb_get_highest_contiguous(slot: number): number;
   _kn_host_rb_step(buttons: number, lx: number, ly: number, cx: number, cy: number): number;
   _kn_host_rb_get_rollbacks(): number;
+  _kn_host_rb_get_replay_frames?(): number;
   _kn_host_rb_get_frame(): number;
   _kn_host_rb_sample_confirmed_hash(frame: number): number;
   _kn_host_rb_export_snapshot(targetFrame: number, outBuf: number, maxSize: number): number;
@@ -142,7 +143,7 @@ async function bootCore(
 }
 
 function buildBridge(core: WasmCoreModule): CoreBridge {
-  return {
+  const bridge: CoreBridge = {
     step: (i: N64Input) => core._kn_host_rb_step(i.buttons, i.lx, i.ly, i.cx, i.cy),
     feed: (slot: number, frame: number, i: N64Input) =>
       core._kn_host_rb_feed(slot, frame, i.buttons, i.lx, i.ly, i.cx, i.cy),
@@ -151,6 +152,10 @@ function buildBridge(core: WasmCoreModule): CoreBridge {
     rollbacks: () => core._kn_host_rb_get_rollbacks() >>> 0,
     sampleConfirmedHash: (frame: number) => core._kn_host_rb_sample_confirmed_hash(frame),
   };
+  if (typeof core._kn_host_rb_get_replay_frames === 'function') {
+    bridge.replayFrames = () => core._kn_host_rb_get_replay_frames!() >>> 0;
+  }
+  return bridge;
 }
 
 export function uploadNeuralWeights(core: WasmCoreModule, modelB64: string): boolean {

@@ -1,7 +1,8 @@
 import type { N64Input } from '../../shared/protocol/wire-codec.ts';
 import type { InputSabReader } from '../input/input-sab.ts';
+import { GameplayQualityMeter, type GameplayQualitySummary } from '../netcode/gameplay-quality.ts';
 import type { EngineDriver } from './engine-driver.ts';
-import type { DriverHost, WasmWorkerOutMessage } from './worker-protocol.ts';
+import type { CoreBridge, DriverHost, WasmWorkerOutMessage } from './worker-protocol.ts';
 
 export const MAX_EARLY_REMOTE_INPUTS = 8192;
 export const MAX_EARLY_SEALS = 16;
@@ -27,6 +28,7 @@ export interface WorkerDriverHostOptions {
   readonly onSteppedPostDrain: (generation: number, simFrame: number) => void;
   readonly post: (msg: WasmWorkerOutMessage) => void;
   readonly cancelTimer: () => void;
+  readonly getGameplayQuality?: () => GameplayQualitySummary | undefined;
 }
 
 export interface StallWakeMutantOptions {
@@ -69,7 +71,14 @@ export function createDriverHost(opts: WorkerDriverHostOptions): DriverHost {
       drain();
       onSteppedPostDrain(gen, simFrame);
     },
-    emitStats: (s) => post({ kind: 'stats', generation: gen, ...s }),
+    emitStats: (s) => {
+      const gameplayQuality = opts.getGameplayQuality?.();
+      post(
+        gameplayQuality
+          ? { kind: 'stats', generation: gen, ...s, gameplayQuality }
+          : { kind: 'stats', generation: gen, ...s },
+      );
+    },
     emitConfirmedHash: (attemptId, frame, hash) =>
       post({ kind: 'confirmed-hash', generation: gen, attemptId, frame, hash }),
     emitGapAsk: (p) => post({ kind: 'gap-ask', generation: gen, ...p }),
@@ -80,6 +89,48 @@ export function createDriverHost(opts: WorkerDriverHostOptions): DriverHost {
       post({ kind: 'error', generation: gen, code, message });
     },
   };
+}
+
+export interface MeteredCoreBridge {
+  readonly bridge: CoreBridge;
+  readonly meter: GameplayQualityMeter;
+  readonly getCoreStallTicks: () => number;
+}
+
+/** Wraps a `CoreBridge` to record GQI v1 tick timings and replay steps without modifying `EngineDriver`. */
+export function createMeteredCoreBridge(inner: CoreBridge, nowMs: () => number): MeteredCoreBridge {
+  const meter = new GameplayQualityMeter(nowMs());
+  let coreStallTicks = 0;
+  let lastReplayFrames = inner.replayFrames ? inner.replayFrames() >>> 0 : 0;
+  const hasReplayCount = typeof inner.replayFrames === 'function';
+  if (!hasReplayCount) meter.markReplayUnavailable();
+  const bridge: CoreBridge = {
+    step(inp) {
+      const t0 = nowMs();
+      const rc = inner.step(inp);
+      const t1 = nowMs();
+      if (rc === -5 || rc === -6) {
+        coreStallTicks += 1;
+        meter.record({ path: 'stall' }, t1);
+      } else if (rc >= 0) {
+        meter.record({ path: 'normal', stepMs: Math.max(0, t1 - t0) }, t1);
+        if (hasReplayCount) {
+          const cur = inner.replayFrames!() >>> 0;
+          const delta = cur >= lastReplayFrames ? cur - lastReplayFrames : 0;
+          lastReplayFrames = cur;
+          if (delta > 0) meter.record({ path: 'replay', replaySteps: delta }, t1);
+        }
+      }
+      return rc;
+    },
+    feed: (slot, frame, inp) => inner.feed(slot, frame, inp),
+    rollbacks: () => inner.rollbacks(),
+    sampleConfirmedHash: (frame) => inner.sampleConfirmedHash(frame),
+  };
+  if (inner.sealSlot) bridge.sealSlot = (slot, sealFrame) => inner.sealSlot!(slot, sealFrame);
+  if (inner.getHighestContiguous) bridge.getHighestContiguous = (slot) => inner.getHighestContiguous!(slot);
+  if (inner.replayFrames) bridge.replayFrames = () => inner.replayFrames!();
+  return { bridge, meter, getCoreStallTicks: () => coreStallTicks };
 }
 
 /** Applies a departed slot's seal frame, posts bounded pre-seal tail chunks, and wakes if unblocked. */
