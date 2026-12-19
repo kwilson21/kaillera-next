@@ -114,15 +114,37 @@ export function normalizeClientIp(raw: string | undefined | null): string {
   return `${formatHexGroup(groups[0]!)}:${formatHexGroup(groups[1]!)}:${formatHexGroup(groups[2]!)}:${formatHexGroup(groups[3]!)}::/64`;
 }
 
+const TRUSTED_IP_HEADER_RE = /^[a-z0-9-]+$/;
+
+/**
+ * Validates a configured single-hop trusted client-IP header name (e.g. `x-kn-client-ip`, `x-real-ip`,
+ * `cf-connecting-ip`). Rejects `x-forwarded-for` to prevent spoofable comma-chain parsing in production.
+ */
+export function sanitizeTrustedIpHeaderName(raw?: string | null): string | null {
+  if (!raw) return null;
+  const cleaned = raw.trim().toLowerCase();
+  if (cleaned.length === 0 || cleaned.length > 64 || cleaned === 'x-forwarded-for') return null;
+  return TRUSTED_IP_HEADER_RE.test(cleaned) ? cleaned : null;
+}
+
 /**
  * Extracts and normalizes client IP from request headers.
- * In production (`isProd === true`), strictly trusts Cloudflare's `cf-connecting-ip` header
- * and never falls back to spoofable `x-forwarded-for`.
+ * - When `trustedHeader` is configured and valid (e.g. `x-kn-client-ip` behind Caddy), strictly reads
+ *   ONLY that header and never falls back to `cf-connecting-ip` (which attackers could spoof off-CF).
+ * - Otherwise, in production (`isProd === true`), strictly trusts Cloudflare's `cf-connecting-ip` header
+ *   and never falls back to spoofable `x-forwarded-for`.
  */
-export function extractClientIp(headers: Headers, isProd: boolean): string {
-  const cfIp = headers.get('cf-connecting-ip')?.trim();
-  if (cfIp) return normalizeClientIp(cfIp);
-  if (isProd) return 'unknown';
+export function extractClientIp(headers: Headers, isProd: boolean, trustedHeader?: string | null): string {
+  const customHeader = sanitizeTrustedIpHeaderName(trustedHeader);
+  if (customHeader !== null) {
+    const customIp = headers.get(customHeader)?.trim();
+    if (customIp) return normalizeClientIp(customIp);
+    if (isProd) return 'unknown';
+  } else {
+    const cfIp = headers.get('cf-connecting-ip')?.trim();
+    if (cfIp) return normalizeClientIp(cfIp);
+    if (isProd) return 'unknown';
+  }
   const xff = headers.get('x-forwarded-for');
   if (!xff) return 'unknown';
   const firstHop = xff.split(',')[0]?.trim();

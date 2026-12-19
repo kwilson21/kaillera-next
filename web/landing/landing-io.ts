@@ -117,6 +117,7 @@ export interface SafeStore {
 
 export interface LandingOptions {
   readonly fetchImpl?: LandingFetch;
+  readonly apiOrigin?: string | undefined;
   readonly location?: { readonly origin: string; readonly search: string; readonly href: string };
   readonly navigate?: (url: string) => void;
   readonly storage?: SafeStore;

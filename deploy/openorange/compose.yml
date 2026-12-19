@@ -1,30 +1,126 @@
-# Pinned-SHA OpenOrange + LiveKit Portability Escape Hatch (ADR v3.1 D2)
-# Verified on every PR by merge-blocking `orange-smoke` CI once Phase 1B backend entrypoint lands.
+# Pinned OpenOrange (1.0.9) + LiveKit + MinIO + coturn + Caddy Standby Stack (ADR v3.1 D2)
+# - Dev / CI smoke:  docker compose -f deploy/openorange/compose.yml up -d livekit minio
+# - Home-box prod:   docker compose -f deploy/openorange/compose.yml --env-file deploy/openorange/.env --profile prod up -d --build
 services:
   livekit:
     image: livekit/livekit-server:v1.8.4
-    command: --dev --bind 0.0.0.0 --node-ip 127.0.0.1
+    command: --bind 0.0.0.0 --node-ip ${KN_PUBLIC_IP:-127.0.0.1} --port 7880 --rtc.tcp_port 7881 --rtc.port_range_start 50000 --rtc.port_range_end 50100
     ports:
-      - '7880:7880'
+      - '127.0.0.1:7880:7880'
       - '7881:7881'
+      - '50000-50100:50000-50100/udp'
     environment:
-      LIVEKIT_KEYS: 'devkey: devsecret_devsecret_devsecret_32b'
+      LIVEKIT_KEYS: '${LIVEKIT_API_KEY:-devkey}: ${LIVEKIT_API_SECRET:-devsecret_devsecret_devsecret_32b}'
     healthcheck:
       test: ['CMD', 'wget', '-qO-', 'http://localhost:7880/']
       interval: 5s
       timeout: 3s
       retries: 10
+    restart: unless-stopped
 
   minio:
     image: minio/minio:RELEASE.2025-04-22T22-12-26Z
     command: server /data --console-address ":9001"
     ports:
-      - '9000:9000'
+      - '127.0.0.1:9000:9000'
+    volumes:
+      - minio_data:/data
     environment:
-      MINIO_ROOT_USER: kn-dev
-      MINIO_ROOT_PASSWORD: kn-dev-password
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-kn-dev}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-kn-dev-password}
     healthcheck:
       test: ['CMD', 'mc', 'ready', 'local']
       interval: 5s
       timeout: 3s
       retries: 10
+    restart: unless-stopped
+
+  openorange:
+    build:
+      context: ../..
+      dockerfile: deploy/openorange/Dockerfile
+    profiles: ['prod']
+    depends_on:
+      livekit:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    ports:
+      - '127.0.0.1:8787:8787'
+    volumes:
+      - openorange_data:/app/worker/.open-orange
+    environment:
+      ENVIRONMENT: ${ENVIRONMENT:-production}
+      PRIMARY_SFU_PROVIDER: ${PRIMARY_SFU_PROVIDER:-livekit}
+      TRUSTED_CLIENT_IP_HEADER: ${TRUSTED_CLIENT_IP_HEADER:-x-kn-client-ip}
+      ALLOWED_WS_ORIGINS: ${ALLOWED_WS_ORIGINS:-https://kaillera-next.thesuperhuman.us,https://backup.kaillera-next.thesuperhuman.us}
+      ALLOWED_CORS_ORIGINS: ${ALLOWED_CORS_ORIGINS:-https://kaillera-next.thesuperhuman.us,https://backup.kaillera-next.thesuperhuman.us}
+      TOKEN_SIGNING_SECRET: ${TOKEN_SIGNING_SECRET:?TOKEN_SIGNING_SECRET is required for prod}
+      IP_HASH_SALT: ${IP_HASH_SALT:?IP_HASH_SALT is required for prod}
+      ADMIN_KEY: ${ADMIN_KEY:?ADMIN_KEY is required for prod}
+      LIVEKIT_ENDPOINT: ${LIVEKIT_ENDPOINT:-ws://livekit:7880}
+      LIVEKIT_API_KEY: ${LIVEKIT_API_KEY:?LIVEKIT_API_KEY is required for prod}
+      LIVEKIT_API_SECRET: ${LIVEKIT_API_SECRET:?LIVEKIT_API_SECRET is required for prod}
+      FALLBACK_TURN_URLS: ${FALLBACK_TURN_URLS:-}
+      FALLBACK_TURN_SECRET: ${FALLBACK_TURN_SECRET:?FALLBACK_TURN_SECRET is required for prod}
+      RIVET_ENDPOINT: ${RIVET_ENDPOINT:-}
+    healthcheck:
+      test: ['CMD', 'curl', '-fsS', 'http://127.0.0.1:8787/health']
+      interval: 10s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  coturn:
+    image: coturn/coturn:4.6.3
+    profiles: ['prod']
+    command:
+      - -n
+      - --log-file=stdout
+      - --listening-port=3478
+      - --min-port=49152
+      - --max-port=49251
+      - --realm=${KN_TURN_REALM:-kaillera-next.thesuperhuman.us}
+      - --use-auth-secret
+      - --static-auth-secret=${FALLBACK_TURN_SECRET:?FALLBACK_TURN_SECRET is required for prod}
+      - --external-ip=${KN_PUBLIC_IP:?KN_PUBLIC_IP is required for prod}
+      - --no-multicast-peers
+      - --no-cli
+      - --no-tlsv1
+      - --no-tlsv1_1
+      - --denied-peer-ip=10.0.0.0-10.255.255.255
+      - --denied-peer-ip=172.16.0.0-172.31.255.255
+      - --denied-peer-ip=192.168.0.0-192.168.255.255
+      - --denied-peer-ip=127.0.0.0-127.255.255.255
+      - --denied-peer-ip=169.254.0.0-169.254.255.255
+    ports:
+      - '3478:3478/udp'
+      - '3478:3478/tcp'
+      - '49152-49251:49152-49251/udp'
+    restart: unless-stopped
+
+  caddy:
+    image: caddy:2.9.1-alpine
+    profiles: ['prod']
+    depends_on:
+      openorange:
+        condition: service_healthy
+      livekit:
+        condition: service_healthy
+    ports:
+      - '80:80'
+      - '443:443'
+    environment:
+      KN_API_HOST: ${KN_API_HOST:-api.kaillera-next.thesuperhuman.us}
+      KN_LIVEKIT_HOST: ${KN_LIVEKIT_HOST:-livekit.kaillera-next.thesuperhuman.us}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    restart: unless-stopped
+
+volumes:
+  minio_data:
+  openorange_data:
+  caddy_data:
+  caddy_config:

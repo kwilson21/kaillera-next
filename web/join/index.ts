@@ -1,3 +1,4 @@
+import { createDeferredRuntimeFetch } from '../site/runtime-config.ts';
 import { mountSiteChrome } from '../site/site-chrome.ts';
 import {
   parseCreatedRoom,
@@ -392,8 +393,9 @@ export function mountJoinV2Dom<E extends JoinEl<E>>(doc: JoinDocument<E>, opts: 
 
 if (typeof document !== 'undefined') {
   const start = (): void => {
-    void mountJoinV2Dom(document);
-    void mountSiteChrome({ doc: document });
+    const fetchImpl = createDeferredRuntimeFetch();
+    void mountJoinV2Dom(document, { fetchImpl });
+    void mountSiteChrome({ doc: document, fetchImpl });
   };
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start, { once: true });
   else start();

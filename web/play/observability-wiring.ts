@@ -76,6 +76,7 @@ export function mountPlayObservability(opts: PlayObservabilityOptions): PlayObse
   const batcher = createObservabilityBatcher({
     roomId: opts.roomId,
     fetchImpl: opts.fetchImpl,
+    apiOrigin: opts.apiOrigin,
     getReconnectToken: opts.getReconnectToken,
     sendBeacon: opts.sendBeacon,
     nowMs,

@@ -1,0 +1,16 @@
+# Home-Box Reverse Proxy & TLS (Topology A Standby)
+# Overwrites X-Kn-Client-IP unconditionally so attackers cannot spoof rate-limit keys.
+
+{$KN_API_HOST:api.kaillera-next.thesuperhuman.us} {
+	reverse_proxy openorange:8787 {
+		header_up X-Kn-Client-IP {remote_host}
+		header_up -CF-Connecting-IP
+		flush_interval -1
+	}
+}
+
+{$KN_LIVEKIT_HOST:livekit.kaillera-next.thesuperhuman.us} {
+	reverse_proxy livekit:7880 {
+		flush_interval -1
+	}
+}
