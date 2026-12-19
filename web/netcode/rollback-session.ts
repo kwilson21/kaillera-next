@@ -43,6 +43,7 @@ export class RollbackSession {
   private readonly core: SimulationCore;
   private readonly transport: TransportAdapter;
   private readonly activeSlots: number[];
+  private readonly remoteSlots: number[];
   private readonly hashCadence: number;
   private readonly edgeStallDeadlineMs: number;
   private readonly onDesyncNotice: ((notice: DesyncNotice) => void) | undefined;
@@ -78,6 +79,7 @@ export class RollbackSession {
     this.localSlot = config.localSlot;
     this.delay = config.delay;
     this.activeSlots = [...config.activeSlots];
+    this.remoteSlots = this.activeSlots.filter((s) => s !== this.localSlot);
     this.hashCadence = config.hashCadenceFrames ?? 30;
     this.edgeStallDeadlineMs = Math.max(1000, config.edgeStallDeadlineMs ?? 10_000);
     this.onDesyncNotice = config.onDesyncNotice;
@@ -134,12 +136,11 @@ export class RollbackSession {
     for (const slot of bundle.activeSlots) {
       if (!this.activeSlots.includes(slot)) {
         this.activeSlots.push(slot);
+        if (slot !== this.localSlot && !this.remoteSlots.includes(slot)) this.remoteSlots.push(slot);
         this.tracker.addSlot(slot, bundle.snapshotFrame - 1);
       }
     }
-    for (const entry of bundle.inputTail) {
-      this.tracker.recordInput(entry.slot, entry.frame, entry.input);
-    }
+    for (const entry of bundle.inputTail) this.tracker.recordInput(entry.slot, entry.frame, entry.input);
 
     // Fast-forward deterministically over contiguous confirmed tail [H .. admissionFrame - 1].
     for (let f = bundle.snapshotFrame; f < bundle.admissionFrame; f += 1) {
@@ -159,13 +160,11 @@ export class RollbackSession {
   admitRemoteSlot(slot: number, admissionFrame: number): void {
     this.wire.resetExtBurst();
     if (!this.activeSlots.includes(slot)) this.activeSlots.push(slot);
+    if (slot !== this.localSlot && !this.remoteSlots.includes(slot)) this.remoteSlots.push(slot);
     this.tracker.addSlot(slot, admissionFrame - 1);
-    for (let f = admissionFrame; f < admissionFrame + this.delay; f += 1) {
+    for (let f = admissionFrame; f < admissionFrame + this.delay; f += 1)
       this.tracker.recordInput(slot, f, NEUTRAL_INPUT);
-    }
-    if (admissionFrame < this.core.getFrame()) {
-      this.scheduleRollback(admissionFrame);
-    }
+    if (admissionFrame < this.core.getFrame()) this.scheduleRollback(admissionFrame);
   }
 
   /** Export a unified AdmissionBundle from the latest confirmed ring slot (D18). */
@@ -214,7 +213,7 @@ export class RollbackSession {
     const currentFrame = this.core.getFrame();
     const inputFrame = currentFrame + this.delay;
 
-    const remotes = this.activeSlots.filter((s) => s !== this.localSlot);
+    const remotes = this.remoteSlots;
     if (inputFrame > this.lastSentInputFrame) {
       this.tracker.recordInput(this.localSlot, inputFrame, localInput);
       this.lastSentInputFrame = inputFrame;
