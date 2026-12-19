@@ -1,4 +1,5 @@
 import type { RoomView, TrainingConsentStatus } from '../../shared/protocol/room-schemas.ts';
+import type { GameplayQualitySummary } from '../netcode/gameplay-quality.ts';
 import type { TransportAdapter } from '../netcode/transport-iface.ts';
 import { createKrecRuntime } from './krec-runtime.ts';
 import { mountMatchHistoryBinder, type MatchHistoryBinderHandle } from './match-history-binder.ts';
@@ -71,6 +72,7 @@ export function mountPlayObservability(opts: PlayObservabilityOptions): PlayObse
   let mismatchCount = 0;
   let firstDivergenceFrame: number | null = null;
   let lastCleanFrame: number | null = null;
+  let latestGameplayQuality: GameplayQualitySummary | null = null;
 
   const rawUa = opts.userAgent ?? (typeof navigator !== 'undefined' ? navigator.userAgent : undefined);
   const batcher = createObservabilityBatcher({
@@ -136,8 +138,37 @@ export function mountPlayObservability(opts: PlayObservabilityOptions): PlayObse
     if (opts.sendTrainingConsent(next)) lastSentConsent = next;
   };
 
+  const pushSessionSummary = (): void => {
+    if (activeAttemptId <= 0 || !activeView || !latestGameplayQuality) return;
+    const slot = opts.getLocalSlot();
+    const gq = latestGameplayQuality;
+    batcher.setSessionContext({
+      matchId: matchIdFor(activeAttemptId),
+      attemptId: activeAttemptId,
+      slot: slot !== null && slot >= 0 ? slot : 0,
+      playerName: opts.getPlayerName?.(),
+      mode: activeView.mode,
+      summary: {
+        gameplayQuality: {
+          version: gq.version,
+          score: gq.score,
+          durationMs: gq.durationMs,
+          forwardTicks: gq.forwardTicks,
+          profiledTicks: gq.profiledTicks,
+          forwardTps: gq.forwardTps,
+          applicationRttMs: gq.applicationRttMs,
+          forwardGapP95Ms: gq.forwardGapP95Ms,
+          inputStallShare: gq.inputStallShare,
+          replayStepsPerForwardTick: gq.replayStepsPerForwardTick,
+          meanNormalStepMs: gq.meanNormalStepMs,
+        },
+      },
+    });
+  };
+
   const pushMetricsSnapshot = (endedBy?: string): void => {
     if (activeAttemptId <= 0 || !activeView) return;
+    pushSessionSummary();
     const slot = opts.getLocalSlot();
     const peerCount = activeView.seats.filter((s) => s.pid !== null && s.sealedAtFrame === null).length;
     batcher.updateMatchMetrics({
@@ -231,6 +262,7 @@ export function mountPlayObservability(opts: PlayObservabilityOptions): PlayObse
         mismatchCount = 0;
         firstDivergenceFrame = null;
         lastCleanFrame = null;
+        latestGameplayQuality = null;
         const matchId = matchIdFor(view.attemptId);
         const playerCount = Math.max(1, view.seats.filter((s) => s.pid !== null).length);
         batcher.setSessionContext({
@@ -321,6 +353,7 @@ export function mountPlayObservability(opts: PlayObservabilityOptions): PlayObse
       }
       rollbacks = stats.rollbacks;
       if (stats.predictions !== undefined) predictions = stats.predictions;
+      if (stats.gameplayQuality) latestGameplayQuality = stats.gameplayQuality;
       pushMetricsSnapshot();
     },
     onStalled(waitingSlots, elapsedMs) {

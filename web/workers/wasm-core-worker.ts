@@ -12,6 +12,7 @@ import {
   applyRemoteInputAndWake,
   applySealAndPostTail,
   createDriverHost,
+  createMeteredCoreBridge,
   MAX_EARLY_REMOTE_INPUTS,
   MAX_EARLY_SEALS,
   sampleCanvasRenderHash,
@@ -52,6 +53,8 @@ let pendingBoot: Promise<void> | null = null;
 let core: LoadedCore | null = null;
 let activeCanvas: OffscreenCanvas | null = null;
 let driver: EngineDriver | null = null;
+let gqiMeter: ReturnType<typeof createMeteredCoreBridge>['meter'] | null = null;
+let gqiCoreStalls: (() => number) | null = null;
 let timer: ReturnType<typeof setTimeout> | null = null;
 let earlyRemote: EarlyRemoteEntry[] = [];
 let earlyRemoteFrames = 0;
@@ -83,7 +86,11 @@ function pump(): void {
   const d = driver;
   if (!d) return;
   try {
+    const beforeCoreStalls = gqiCoreStalls?.() ?? 0;
     const wakeMs = d.tick();
+    if (!d.isStopped() && !d.isPaused() && d.isStalled() && (gqiCoreStalls?.() ?? 0) === beforeCoreStalls) {
+      gqiMeter?.record({ path: 'stall' }, performance.now());
+    }
     if (!d.isStopped()) schedule(wakeMs);
   } catch (err) {
     d.stop(); // e.g. a WASM trap inside the step: report it instead of silently dying
@@ -220,6 +227,8 @@ function resetWorkerQueues(): void {
   earlyVideoOverride = null;
   loadedRomSha256 = null;
   lastNativePause = null;
+  gqiMeter = null;
+  gqiCoreStalls = null;
 }
 
 async function bootEngine(msg: WasmWorkerBootMessage): Promise<void> {
@@ -252,6 +261,9 @@ async function bootEngine(msg: WasmWorkerBootMessage): Promise<void> {
     earlyNeuralEnabled = null;
     const ring = new SabAudioRing(msg.audioSab);
     const drain = createAudioDrain(loaded.mod, ring, msg.audioSampleRate > 0 ? msg.audioSampleRate : 48000);
+    const metered = createMeteredCoreBridge(loaded.bridge, () => performance.now());
+    gqiMeter = metered.meter;
+    gqiCoreStalls = metered.getCoreStallTicks;
     const host = createDriverHost({
       generation: gen,
       input: new InputSabReader(msg.inputSab),
@@ -262,10 +274,11 @@ async function bootEngine(msg: WasmWorkerBootMessage): Promise<void> {
       },
       post,
       cancelTimer,
+      getGameplayQuality: () => gqiMeter?.summary(performance.now(), null),
     });
     const { attemptId, localSlot, activeSlotMask, delayFrames, mode, streamingHost } = msg;
     const d = new EngineDriver(
-      loaded.bridge,
+      metered.bridge,
       host,
       streamingHost !== undefined
         ? { attemptId, localSlot, activeSlotMask, delayFrames, mode, streamingHost }
@@ -298,6 +311,8 @@ async function handleStop(gen: number): Promise<void> {
   cancelTimer();
   driver?.stop();
   driver = null;
+  gqiMeter = null;
+  gqiCoreStalls = null;
   if (pendingBoot) await pendingBoot; // an in-flight boot sees `stopRequested` and leaves its core for us to dispose
   const result = core ? core.dispose() : { contextLost: false };
   core = null;
@@ -381,7 +396,9 @@ scope.addEventListener?.('message', (ev: MessageEvent<WasmWorkerInMessage>) => {
     pauseForSnapshot();
   } else if (msg.kind === 'resume') {
     if (driver && !driver.isStopped()) {
+      const wasPaused = driver.isPaused();
       lastNativePause = null;
+      if (wasPaused) gqiMeter?.reset(performance.now());
       driver.resume();
       schedule(0);
     }
@@ -422,6 +439,7 @@ scope.addEventListener?.('message', (ev: MessageEvent<WasmWorkerInMessage>) => {
     const ok = Boolean(core && driver && core.installResyncSnapshot(new Uint8Array(snapshotBytes)));
     if (ok) {
       core?.applySsb64OnlineCheats?.(loadedRomSha256);
+      gqiMeter?.reset(performance.now());
       driver?.resetResyncBaseline(frame);
       reportNativePause(generation, null);
     }

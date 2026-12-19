@@ -1,5 +1,6 @@
 import type { N64Input } from '../../shared/protocol/wire-codec.ts';
 import type { NativePause } from '../../shared/roms/native-pause.ts';
+import type { GameplayQualitySummary } from '../netcode/gameplay-quality.ts';
 
 /**
  * Main thread <-> WASM core worker message protocol (types only; no runtime code).
@@ -170,6 +171,7 @@ export type WasmWorkerOutMessage =
       readonly confirmedFrame: number;
       readonly confirmedHash: number;
       readonly predictions?: number;
+      readonly gameplayQuality?: GameplayQualitySummary;
     }
   | {
       readonly kind: 'confirmed-hash';
@@ -246,6 +248,7 @@ export interface CoreBridge {
   sealSlot?(slot: number, sealFrame: number): number;
   getHighestContiguous?(slot: number): number;
   rollbacks(): number;
+  replayFrames?(): number;
   sampleConfirmedHash(frame: number): number;
 }
 
@@ -268,6 +271,7 @@ export interface DriverHost {
     confirmedFrame: number;
     confirmedHash: number;
     predictions?: number;
+    gameplayQuality?: GameplayQualitySummary;
   }): void;
   emitConfirmedHash?(attemptId: number, frame: number, hash: number): void;
   emitGapAsk?(p: { attemptId: number; targetSlot: number; fromFrame: number; toFrame: number }): void;

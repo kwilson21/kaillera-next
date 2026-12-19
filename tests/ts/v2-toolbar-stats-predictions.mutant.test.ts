@@ -61,7 +61,7 @@ test('K4 toolbar stats & predictions mutants fail RED: #toolbar-info.active, liv
     const m2 = await mut<typeof S6>(tmp, 'web/play/hud-dialog-binders.ts', 'stats?.predictions', 'undefined');
     const m3 = await mut<typeof S6>(tmp, 'web/play/hud-dialog-binders.ts', '!opts.getStreamStats ||', 'true ||');
     const le0 = await mut<typeof LE>(tmp, 'web/play/live-emulator.ts', '', '');
-    const m4 = await mut<typeof LE>(tmp, 'web/play/live-emulator.ts', ', predictions: msg.predictions', '');
+    const m4 = await mut<typeof LE>(tmp, 'web/play/live-emulator.ts', 'predictions: msg.predictions,', '');
     const [b0, b1, b2] = await Promise.all([checkS6(S6), checkS6(m2), checkS6(m3)]);
     assert.ok(checkShell(SB) && !checkShell(m1) && b0[0] && b0[1] && !b1[0] && !b2[1] && le(le0) === 9 && !le(m4));
   } finally {
