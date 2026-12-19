@@ -1,10 +1,9 @@
 import type { RoomView } from '../../shared/protocol/room-schemas.ts';
 import { nativePauseEqual, type NativePause } from '../../shared/roms/native-pause.ts';
-import type { TransportAdapter } from '../netcode/transport-iface.ts';
 import type { WasmWorkerOutMessage } from '../workers/worker-protocol.ts';
 import { connectedPlayerCount, delayForStart, popcount } from './attempt-plan.ts';
 import { mountPlayAudioRuntime } from './play-audio-runtime.ts';
-import { computeAutoDelayFrames, formatEffectiveDelayText } from './auto-delay.ts';
+import * as autoDelay from './auto-delay.ts';
 import { CoreHost } from './core-host.ts';
 import { queryLiveEmulatorDom } from './dom-bindings.ts';
 import { isRoomHostSlot } from './engine-boot-options.ts';
@@ -63,17 +62,9 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
     return `Running ${info.rom.name} (${players === 1 ? 'Solo 0f' : `${players}P ${mode} ${info.delayFrames}f`})`;
   };
 
-  const connAware: TransportAdapter & { readonly isConnected?: () => boolean } = transport;
-  const getPeerRttMs = (slot: number): number | null =>
-    connAware.isConnected && !connAware.isConnected()
-      ? null
-      : typeof transport.getMeasuredRttMs === 'function'
-        ? transport.getMeasuredRttMs(slot)
-        : typeof transport.getRttMs === 'function'
-          ? transport.getRttMs(slot)
-          : null;
+  const getPeerRttMs = (slot: number): number | null => autoDelay.readConnectedPeerRttMs(transport, slot);
   const getAutoDelayFrames = () =>
-    computeAutoDelayFrames(controller.getLatestView(), controller.getLocalSlot(), getPeerRttMs);
+    autoDelay.computeAutoDelayFrames(controller.getLatestView(), controller.getLocalSlot(), getPeerRttMs);
 
   let neuralEnabled = neuralWeights.loadNeuralPredictionEnabled(opts.storage);
   if (optNeural) optNeural.checked = neuralEnabled;
@@ -136,11 +127,24 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
       case 'gap-ask':
         sync.sendGapAsk(msg.attemptId, msg.targetSlot, msg.fromFrame, msg.toFrame);
         break;
-      case 'stats':
+      case 'stats': {
         if (perfReadout) perfReadout.textContent = `${msg.fps} FPS · Frame ${msg.frame} · Rollbacks ${msg.rollbacks}`;
         if (nativePause !== null) broadcastStreamingPause(nativePause);
-        opts.onStats?.({ fps: msg.fps, frame: msg.frame, rollbacks: msg.rollbacks, predictions: msg.predictions });
+        const gameplayQuality = autoDelay.finalizeStatsGameplayQuality(
+          msg.gameplayQuality,
+          controller.getLatestView(),
+          controller.getLocalSlot(),
+          getPeerRttMs,
+        );
+        opts.onStats?.({
+          fps: msg.fps,
+          frame: msg.frame,
+          rollbacks: msg.rollbacks,
+          predictions: msg.predictions,
+          gameplayQuality,
+        });
         break;
+      }
       case 'confirmed-hash':
         opts.onConfirmedHash?.(msg.attemptId, msg.frame, msg.hash);
         sync.handleWorkerConfirmedHash(msg.attemptId, controller.getLocalSlot() ?? 0, msg.frame, msg.hash);
@@ -314,7 +318,7 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
     if (delaySelect && delayAuto) delaySelect.disabled = delayAuto.checked;
     if (!delayEffective) return;
     const mode = hostModeToGameMode(modeSelect?.value, controller.getLatestView()?.mode ?? 'rollback');
-    delayEffective.textContent = formatEffectiveDelayText(
+    delayEffective.textContent = autoDelay.formatEffectiveDelayText(
       delayAuto?.checked ?? true,
       getAutoDelayFrames(),
       Number(delaySelect?.value ?? 1),
