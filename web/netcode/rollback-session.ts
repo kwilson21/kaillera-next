@@ -47,6 +47,7 @@ export class RollbackSession {
   private readonly edgeStallDeadlineMs: number;
   private readonly onDesyncNotice: ((notice: DesyncNotice) => void) | undefined;
   private readonly mutantSkipTagSeed: boolean;
+  private readonly inputEq: (a: N64Input, b: N64Input) => boolean;
   private readonly snapshots = new SnapshotRing();
   private readonly scratchFrameInputs = new Map<number, N64Input>();
   private readonly lastPredicted: Array<N64Input> = [NEUTRAL_INPUT, NEUTRAL_INPUT, NEUTRAL_INPUT, NEUTRAL_INPUT];
@@ -81,6 +82,7 @@ export class RollbackSession {
     this.edgeStallDeadlineMs = Math.max(1000, config.edgeStallDeadlineMs ?? 10_000);
     this.onDesyncNotice = config.onDesyncNotice;
     this.mutantSkipTagSeed = config.mutantSkipTagSeed ?? false;
+    this.inputEq = config.mutantInputEquals ?? inputsEqual;
     this.tracker = new ConfirmedTracker(config.attemptId, config.localSlot, config.activeSlots, -1);
 
     // Seed initial delay frames [0 .. delay - 1] with neutral input for all slots.
@@ -428,7 +430,7 @@ export class RollbackSession {
   private ingestRemoteInput(slot: number, frame: number, input: N64Input, current: number): void {
     if (!this.tracker.recordInput(slot, frame, input) || frame >= current) return;
     const applied = this.snapshots.getApplied(frame, slot);
-    if (applied && !inputsEqual(applied, input)) this.scheduleRollback(frame);
+    if (applied && !this.inputEq(applied, input)) this.scheduleRollback(frame);
   }
 
   private handleControlMessage(fromSlot: number, msg: ControlMessage): void {

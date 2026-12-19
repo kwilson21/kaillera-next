@@ -44,6 +44,8 @@ export interface RollbackSessionConfig {
   readonly onDesyncNotice?: (notice: DesyncNotice) => void;
   /** Test-only mutant hook (K4): skips applied_tag_frame seeding on admission when true. */
   readonly mutantSkipTagSeed?: boolean;
+  /** Test-only mutant hook (K4): overrides exact input equality check when provided. */
+  readonly mutantInputEquals?: (a: N64Input, b: N64Input) => boolean;
 }
 
 export type TickAction = 'stepped' | 'throttled-hard' | 'stalled-edge' | 'stalled-timeout' | 'replayed-and-stepped';
