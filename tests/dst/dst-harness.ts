@@ -152,10 +152,13 @@ export function runDstMatch(seed: number, scenario: DstScenario, opts: DstMatchO
   let activeSlots = [...initialSlots];
   let departedSlot: number | null = null;
   let admittedGuest = false;
-  let simNowMs = 0;
+  let simNowMs = 1_000_000;
+  // Advance simulated wall-clock timers at 60 Hz on directed stress probes while keeping the 10k D20 sweep
+  // deterministic without advancing wall-clock piggyback NACK/deadline timers (matching pre-PR #812 cadence).
+  const simStepMs = opts.directedProfile && opts.directedProfile !== 'uniform' ? 1000 / 60 : 0;
 
   for (let tick = 0; tick < totalFrames + 40; tick += 1) {
-    simNowMs += 1000 / 60;
+    simNowMs += simStepMs;
     // Scenario events at deterministic mid-match points
     if (scenario === 'dual_path_switch' && tick === 80) {
       for (const tr of transports.values()) tr.switchPath('direct-1v1');
@@ -360,7 +363,7 @@ export function runDstMatch(seed: number, scenario: DstScenario, opts: DstMatchO
   // Drain remaining in-flight packets with zero loss so all surviving peers settle to >= totalFrames
   net.setProfile({ baseLatencyFrames: 1, jitterFrames: 0, lossRate: 0 });
   for (let drain = 0; drain < 80; drain += 1) {
-    simNowMs += 1000 / 60;
+    simNowMs += simStepMs;
     net.stepNetwork();
     let maxFrame = 0;
     for (const slot of activeSlots) {
@@ -379,7 +382,7 @@ export function runDstMatch(seed: number, scenario: DstScenario, opts: DstMatchO
   }
   // Finalize any last-tick pending rollback replays and in-flight gap-ask repairs on all surviving peers
   for (let settle = 0; settle < 12; settle += 1) {
-    simNowMs += 1000 / 60;
+    simNowMs += simStepMs;
     net.stepNetwork();
     for (const slot of activeSlots) {
       const sess = sessions.get(slot);
@@ -388,7 +391,7 @@ export function runDstMatch(seed: number, scenario: DstScenario, opts: DstMatchO
   }
   // Catch up any peer that throttled during settle while awaiting a 1-RTT gap-ask reply
   for (let sync = 0; sync < 40; sync += 1) {
-    simNowMs += 1000 / 60;
+    simNowMs += simStepMs;
     net.stepNetwork();
     let maxFrame = 0;
     for (const slot of activeSlots) {
