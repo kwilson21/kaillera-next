@@ -1,0 +1,112 @@
+name: OpenOrange Portability Smoke
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'worker/**'
+      - 'shared/**'
+      - 'web/site/**'
+      - 'scripts/build-web.mjs'
+      - 'deploy/openorange/**'
+      - 'tests/integration/orange-smoke.mjs'
+      - '.github/workflows/orange-smoke.yml'
+  merge_group:
+  pull_request:
+    paths:
+      - 'worker/**'
+      - 'shared/**'
+      - 'web/site/**'
+      - 'scripts/build-web.mjs'
+      - 'deploy/openorange/**'
+      - 'tests/integration/orange-smoke.mjs'
+      - '.github/workflows/orange-smoke.yml'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  orange-smoke:
+    name: orange-smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install locked Node dependencies and build web assets
+        run: |
+          npm ci --ignore-scripts
+          npm run build
+
+      - name: Start pinned LiveKit and MinIO containers
+        run: |
+          set -euo pipefail
+          docker compose -f deploy/openorange/compose.yml up -d livekit minio
+          for _ in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:7880/ > /dev/null && curl -sf http://127.0.0.1:9000/minio/health/live > /dev/null; then
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "::error::LiveKit or MinIO failed to become healthy within 30s"
+          docker compose -f deploy/openorange/compose.yml logs
+          exit 1
+
+      - name: Start OpenOrange worker (zero Cloudflare secrets)
+        run: |
+          set -euo pipefail
+          cat > worker/.dev.vars <<'EOF'
+          ENVIRONMENT=production
+          PRIMARY_SFU_PROVIDER=livekit
+          TRUSTED_CLIENT_IP_HEADER=x-kn-client-ip
+          ALLOWED_WS_ORIGINS=https://backup.kaillera-next.thesuperhuman.us
+          ALLOWED_CORS_ORIGINS=https://backup.kaillera-next.thesuperhuman.us
+          TOKEN_SIGNING_SECRET=orange-smoke-signing-secret-32-bytes-min
+          IP_HASH_SALT=orange-smoke-ip-hash-salt-32-bytes-min
+          ADMIN_KEY=orange-smoke-admin-key-32-bytes-min
+          LIVEKIT_ENDPOINT=ws://127.0.0.1:7880
+          LIVEKIT_API_KEY=devkey
+          LIVEKIT_API_SECRET=devsecret_devsecret_devsecret_32b
+          FALLBACK_TURN_URLS=turn:127.0.0.1:3478?transport=udp
+          FALLBACK_TURN_SECRET=orange-smoke-turn-secret-32-bytes-min
+          EOF
+          nohup npx --yes open-orange@1.0.9 dev -c worker/wrangler.jsonc --ip 127.0.0.1 --port 8787 --json > /tmp/open-orange.log 2>&1 &
+          echo $! > /tmp/open-orange.pid
+          for _ in $(seq 1 60); do
+            if curl -sf http://127.0.0.1:8787/health > /dev/null; then exit 0; fi
+            sleep 1
+          done
+          echo "::error::OpenOrange worker failed to answer /health within 60s"
+          tail -n 100 /tmp/open-orange.log
+          exit 1
+
+      - name: Run full zero-Cloudflare room, WS, LiveKit, and TURN smoke test
+        env:
+          ORANGE_WORKER_URL: http://127.0.0.1:8787
+          ORANGE_TEST_ORIGIN: https://backup.kaillera-next.thesuperhuman.us
+          ORANGE_EXPECT_TURN: '1'
+        run: node tests/integration/orange-smoke.mjs --require-worker
+
+      - name: Dump OpenOrange log on failure
+        if: failure()
+        run: tail -n 150 /tmp/open-orange.log || true
+
+      - name: Tear down OpenOrange, containers, and temporary secrets
+        if: always()
+        run: |
+          if [ -f /tmp/open-orange.pid ]; then kill "$(cat /tmp/open-orange.pid)" 2>/dev/null || true; fi
+          rm -rf worker/.dev.vars worker/.open-orange /tmp/open-orange.pid
+          docker compose -f deploy/openorange/compose.yml down -v || true

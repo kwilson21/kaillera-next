@@ -25,6 +25,7 @@ export interface TrainingRouteDeps {
   readonly krecBucket?: R2BucketLike;
   readonly ipHashSalt?: string;
   readonly isProd?: boolean;
+  readonly trustedClientIpHeader?: string | undefined;
   readonly inputTrainingEnabled?: boolean;
   readonly trainingConsentLimiter?: SlidingWindowLimiter;
   readonly trainingConsentReadDeadlineMs?: number;
@@ -239,7 +240,7 @@ export function registerTrainingRoutes(app: Hono, deps: TrainingRouteDeps, nowMs
 
   app.get('/api/input-training/consent', async (c) => {
     const rate = await enforceTrainingRateLimit(
-      extractClientIp(c.req.raw.headers, Boolean(deps.isProd)),
+      extractClientIp(c.req.raw.headers, Boolean(deps.isProd), deps.trustedClientIpHeader),
       limiter,
       deps,
       nowMs(),
@@ -272,7 +273,7 @@ export function registerTrainingRoutes(app: Hono, deps: TrainingRouteDeps, nowMs
   app.post('/api/input-training/consent', async (c) => {
     const now = nowMs();
     const rate = await enforceTrainingRateLimit(
-      extractClientIp(c.req.raw.headers, Boolean(deps.isProd)),
+      extractClientIp(c.req.raw.headers, Boolean(deps.isProd), deps.trustedClientIpHeader),
       limiter,
       deps,
       now,
@@ -333,7 +334,7 @@ export function registerTrainingRoutes(app: Hono, deps: TrainingRouteDeps, nowMs
   app.post('/api/input-training/withdraw', async (c) => {
     const now = nowMs();
     const rate = await enforceTrainingRateLimit(
-      extractClientIp(c.req.raw.headers, Boolean(deps.isProd)),
+      extractClientIp(c.req.raw.headers, Boolean(deps.isProd), deps.trustedClientIpHeader),
       limiter,
       deps,
       now,

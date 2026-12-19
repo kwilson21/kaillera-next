@@ -43,6 +43,7 @@ export interface PlayObservabilityOptions {
   readonly doc?: Document | undefined;
   readonly roomId: string;
   readonly fetchImpl: typeof fetch;
+  readonly apiOrigin?: string | undefined;
   readonly launchCoreBuildId?: string | null | undefined;
   readonly getReconnectToken: () => string | null;
   readonly getLocalSlot: () => number | null;

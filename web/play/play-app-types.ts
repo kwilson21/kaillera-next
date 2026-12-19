@@ -1,3 +1,4 @@
+import type { RuntimeConfig } from '../site/runtime-config.ts';
 import type { ControlTransferManager } from '../transport/control-transfer-manager.ts';
 import type { DeferredSfuTransport } from '../transport/deferred-sfu-transport.ts';
 import type { RoomTransportCoordinator } from '../transport/room-transport-coordinator.ts';
@@ -26,4 +27,5 @@ export interface MountPlayV2Options {
   readonly storage?: StorageLike | null | undefined;
   readonly onRestoredSnapshot?: (record: VerifiedMatchSave) => void;
   readonly getHighestContiguousFrame?: (departedSlot: number) => number;
+  readonly runtimeConfig?: RuntimeConfig | undefined;
 }

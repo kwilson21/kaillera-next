@@ -1,4 +1,5 @@
 import type { RoomView } from '../../shared/protocol/room-schemas.ts';
+import { resolveAbsoluteApiUrl, type RuntimeConfig } from '../site/runtime-config.ts';
 import { ControlTransferManager } from '../transport/control-transfer-manager.ts';
 import { DeferredSfuTransport, DEFAULT_SFU_ATTACH_TIMEOUT_MS } from '../transport/deferred-sfu-transport.ts';
 import type { SfuProviderKind, SfuTransportAdapter } from '../transport/sfu-adapter.ts';
@@ -150,6 +151,7 @@ export interface RoomSfuConnectorOptions {
   readonly onConnected: (slot: number, provider: SfuProviderKind) => void;
   readonly onError: (message: string) => void;
   readonly nowMs?: (() => number) | undefined;
+  readonly runtimeConfig?: RuntimeConfig | undefined;
 }
 
 const SFU_RECONNECT_COOLDOWN_MS = 2_000;
@@ -257,7 +259,7 @@ export function createRoomSfuConnector(opts: RoomSfuConnectorOptions): (view: Ro
           rawCreds.provider === 'cloudflare-realtime'
             ? {
                 ...rawCreds,
-                endpointUrl: `${globalThis.location.origin}/api/v2/sfu/cf`,
+                endpointUrl: resolveAbsoluteApiUrl('/api/v2/sfu/cf', opts.runtimeConfig),
                 token: (mySeat ? reconnectToken : null) ?? rawCreds.token,
               }
             : rawCreds;

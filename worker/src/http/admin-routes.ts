@@ -34,6 +34,7 @@ export const ADMIN_RETENTION_DAYS = 7;
 export interface AdminRoutesDeps {
   readonly adminKey: string;
   readonly isProd?: boolean;
+  readonly trustedClientIpHeader?: string | undefined;
   readonly lobby: Pick<LobbyDirectoryAdapter, 'listAdminRooms'>;
   readonly db?: D1DatabaseLike;
   readonly krecBucket?: R2BucketLike;
@@ -84,7 +85,7 @@ export function registerAdminRoutes(
     const wrapped = async (c: Context): Promise<Response> => {
       const verdict = await guard.authorize(
         extractAdminBearer(c),
-        extractClientIp(c.req.raw.headers, Boolean(deps.isProd)),
+        extractClientIp(c.req.raw.headers, Boolean(deps.isProd), deps.trustedClientIpHeader),
         nowMs(),
       );
       if (verdict === 'locked') return c.json({ error: 'Admin access temporarily locked' }, 429);

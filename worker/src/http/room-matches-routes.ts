@@ -120,7 +120,7 @@ export function registerRoomMatchesRoutes(
     const idCheck = RoomIdSchema.safeParse(c.req.param('roomId'));
     if (!idCheck.success) return c.json({ error: 'Invalid roomId' }, 400);
     const lookup = await lookupWithMissGuard(
-      extractClientIp(c.req.raw.headers, deps.isProd),
+      extractClientIp(c.req.raw.headers, deps.isProd, deps.trustedClientIpHeader),
       nowMs(),
       routeLimiters,
       () => deps.rooms.getRoomMatches(idCheck.data),
@@ -131,7 +131,7 @@ export function registerRoomMatchesRoutes(
 
   app.post('/api/v2/rooms/:roomId/matches/:attemptId/krec', async (c) => {
     const now = nowMs();
-    if (!uploadLimiter.allow(extractClientIp(c.req.raw.headers, deps.isProd), now)) {
+    if (!uploadLimiter.allow(extractClientIp(c.req.raw.headers, deps.isProd, deps.trustedClientIpHeader), now)) {
       return c.json({ error: 'Upload rate-limited' }, 429);
     }
     const idCheck = RoomIdSchema.safeParse(c.req.param('roomId'));
@@ -315,7 +315,10 @@ export function registerRoomMatchesRoutes(
 
   app.get('/api/v2/rooms/:roomId/matches/:attemptId/krec', async (c) => {
     const now = nowMs();
-    const readVerdict = routeLimiters.publicRead.allowWithRetry(extractClientIp(c.req.raw.headers, deps.isProd), now);
+    const readVerdict = routeLimiters.publicRead.allowWithRetry(
+      extractClientIp(c.req.raw.headers, deps.isProd, deps.trustedClientIpHeader),
+      now,
+    );
     if (!readVerdict.allowed) return rateLimitResponse(readVerdict.retryAfterSec);
 
     const idCheck = RoomIdSchema.safeParse(c.req.param('roomId'));

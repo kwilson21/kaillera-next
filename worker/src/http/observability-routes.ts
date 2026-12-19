@@ -60,7 +60,7 @@ export function registerObservabilityRoutes(app: Hono, deps: ObservabilityRouteC
     const queryReject = rejectQueryToken(c);
     if (queryReject) return queryReject;
     const now = nowMs();
-    const ip = obsClientIp(c, isProd);
+    const ip = obsClientIp(c, isProd, deps.trustedClientIpHeader);
     if (!limiter.allow(ip, now)) return c.json({ error: 'Rate limited' }, 429);
 
     const parsed = await parseLimitedStrictJson(
@@ -166,7 +166,7 @@ export function registerObservabilityRoutes(app: Hono, deps: ObservabilityRouteC
     const queryReject = rejectQueryToken(c);
     if (queryReject) return queryReject;
     const now = nowMs();
-    const ip = obsClientIp(c, isProd);
+    const ip = obsClientIp(c, isProd, deps.trustedClientIpHeader);
     if (!limiter.allow(ip, now)) return c.json({ error: 'Rate limited' }, 429);
 
     const parsed = await parseLimitedStrictJson(
@@ -215,7 +215,7 @@ export function registerObservabilityRoutes(app: Hono, deps: ObservabilityRouteC
     const queryReject = rejectQueryToken(c);
     if (queryReject) return queryReject;
     const now = nowMs();
-    const ip = obsClientIp(c, isProd);
+    const ip = obsClientIp(c, isProd, deps.trustedClientIpHeader);
     if (!limiter.allow(ip, now)) return c.json({ error: 'Rate limited' }, 429);
 
     const parsed = await parseLimitedStrictJson(
@@ -308,7 +308,7 @@ export function registerObservabilityRoutes(app: Hono, deps: ObservabilityRouteC
     const queryReject = rejectQueryToken(c);
     if (queryReject) return queryReject;
     const now = nowMs();
-    const ip = obsClientIp(c, isProd);
+    const ip = obsClientIp(c, isProd, deps.trustedClientIpHeader);
     if (!limiter.allow(ip, now)) return c.json({ error: 'Rate limited' }, 429);
 
     const parsed = await parseLimitedStrictJson(
@@ -370,7 +370,8 @@ export function registerObservabilityRoutes(app: Hono, deps: ObservabilityRouteC
     const queryReject = rejectQueryToken(c);
     if (queryReject) return queryReject;
     const now = nowMs();
-    if (!limiter.allow(obsClientIp(c, isProd), now)) return c.json({ error: 'Rate limited' }, 429);
+    if (!limiter.allow(obsClientIp(c, isProd, deps.trustedClientIpHeader), now))
+      return c.json({ error: 'Rate limited' }, 429);
 
     const contentType = (c.req.header('content-type') ?? '').toLowerCase();
     let roomId: string;

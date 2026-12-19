@@ -135,7 +135,7 @@ export async function handleArtifactUpload(
   pathKeyParam: string | null,
 ): Promise<Response> {
   const uploadLimiter = deps.uploadLimiter ?? getIsolateUploadLimiter();
-  if (!uploadLimiter.allow(extractClientIp(c.req.raw.headers, deps.isProd), nowMs())) {
+  if (!uploadLimiter.allow(extractClientIp(c.req.raw.headers, deps.isProd, deps.trustedClientIpHeader), nowMs())) {
     return c.json({ error: 'Upload rate-limited' }, 429);
   }
   const rawToken = extractBearerToken(c.req.header('authorization'));
@@ -250,7 +250,7 @@ export function registerUploadRoutes({
   const uploadLimiter = deps.uploadLimiter ?? getIsolateUploadLimiter();
   app.post('/api/v2/uploads/token', async (c) => {
     const now = nowMs();
-    if (!uploadLimiter.allow(extractClientIp(c.req.raw.headers, deps.isProd), now)) {
+    if (!uploadLimiter.allow(extractClientIp(c.req.raw.headers, deps.isProd, deps.trustedClientIpHeader), now)) {
       return c.json({ error: 'Upload token rate-limited' }, 429);
     }
     const parsed = await parseStrictJson(c.req.raw, UploadTokenBodySchema);

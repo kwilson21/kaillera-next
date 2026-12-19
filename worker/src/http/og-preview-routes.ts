@@ -25,6 +25,7 @@ export interface JpegDimensions {
 export interface OgPreviewRouteDeps {
   readonly tokenSigningSecret: string;
   readonly isProd?: boolean;
+  readonly trustedClientIpHeader?: string | undefined;
   readonly rooms: Pick<RoomDirectoryAdapter, 'validateUploadScope' | 'getRoomView'>;
   readonly lobby?: Pick<LobbyDirectoryAdapter, 'noteRoomFrame'> | undefined;
   readonly ipHashSalt?: string;
@@ -176,7 +177,7 @@ export function registerOgPreviewRoutes(app: Hono, deps: OgPreviewRouteDeps, now
 
   app.put('/api/v2/rooms/:roomId/frame', async (c) => {
     const now = nowMs();
-    const ip = extractClientIp(c.req.raw.headers, Boolean(deps.isProd));
+    const ip = extractClientIp(c.req.raw.headers, Boolean(deps.isProd), deps.trustedClientIpHeader);
     if (!limiter.allow(ip, now)) {
       return c.json({ error: 'Rate limited' }, 429);
     }
@@ -277,7 +278,7 @@ export function registerOgPreviewRoutes(app: Hono, deps: OgPreviewRouteDeps, now
   });
 
   const serveRoomFrameJpg = async (c: Context, roomIdParam: string) => {
-    if (!limiter.allow(extractClientIp(c.req.raw.headers, Boolean(deps.isProd)), nowMs())) {
+    if (!limiter.allow(extractClientIp(c.req.raw.headers, Boolean(deps.isProd), deps.trustedClientIpHeader), nowMs())) {
       return c.json({ error: 'Rate limited' }, 429);
     }
     const idCheck = RoomIdSchema.safeParse(roomIdParam);
