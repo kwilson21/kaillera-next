@@ -84,6 +84,7 @@ export interface DstMatchOptions {
   readonly frames?: number;
   readonly mutantSkipTagSeed?: boolean;
   readonly mutantCorruptSealFrame?: boolean;
+  readonly directedProfile?: 'uniform' | 'micro_nudge' | 'burst_jitter';
 }
 
 export interface DstMatchOutcome {
@@ -111,9 +112,11 @@ function sampleInput(rng: SeededRng, prev: N64Input): N64Input {
 export function runDstMatch(seed: number, scenario: DstScenario, opts: DstMatchOptions = {}): DstMatchOutcome {
   const totalFrames = opts.frames ?? 300;
   const rng = new SeededRng(seed);
-  const lossRate = scenario === 'packet_loss' ? 0.01 + rng.nextFloat() * 0.07 : 0.02;
-  const jitterFrames = scenario === 'jitter' ? 1 + rng.nextInt(3) : rng.nextInt(2);
-  const baseLatencyFrames = 1 + rng.nextInt(2);
+  const lossRate =
+    opts.directedProfile === 'burst_jitter' ? 0.08 : scenario === 'packet_loss' ? 0.01 + rng.nextFloat() * 0.07 : 0.02;
+  const jitterFrames =
+    opts.directedProfile === 'burst_jitter' ? 5 : scenario === 'jitter' ? 1 + rng.nextInt(3) : rng.nextInt(2);
+  const baseLatencyFrames = opts.directedProfile === 'burst_jitter' ? 2 : 1 + rng.nextInt(2);
   const delay = scenario === 'solo_to_2p' ? 0 : 2;
   const slots = scenario === 'departed_slot_seal' ? [0, 1, 2] : [0, 1];
 
@@ -149,8 +152,10 @@ export function runDstMatch(seed: number, scenario: DstScenario, opts: DstMatchO
   let activeSlots = [...initialSlots];
   let departedSlot: number | null = null;
   let admittedGuest = false;
+  let simNowMs = 0;
 
   for (let tick = 0; tick < totalFrames + 40; tick += 1) {
+    simNowMs += 1000 / 60;
     // Scenario events at deterministic mid-match points
     if (scenario === 'dual_path_switch' && tick === 80) {
       for (const tr of transports.values()) tr.switchPath('direct-1v1');
@@ -329,9 +334,25 @@ export function runDstMatch(seed: number, scenario: DstScenario, opts: DstMatchO
       const sess = sessions.get(slot);
       if (!sess) continue;
       if ((cores.get(slot)?.getFrame() ?? 0) >= totalFrames) continue;
-      const inp = sampleInput(rng, prevInputs.get(slot) ?? { buttons: 0, lx: 0, ly: 0, cx: 0, cy: 0 });
+      const prev = prevInputs.get(slot) ?? { buttons: 0, lx: 0, ly: 0, cx: 0, cy: 0 };
+      const inp =
+        opts.directedProfile === 'micro_nudge'
+          ? {
+              buttons: tick % 17 === 0 ? 1 : 0,
+              lx:
+                slot % 2 === 0
+                  ? Math.max(-128, Math.min(127, prev.lx + (tick % 4 === 0 ? 1 : tick % 4 === 2 ? -1 : 0)))
+                  : 0,
+              ly:
+                slot % 2 === 1
+                  ? Math.max(-128, Math.min(127, prev.ly + (tick % 4 === 0 ? 1 : tick % 4 === 2 ? -1 : 0)))
+                  : 0,
+              cx: 0,
+              cy: 0,
+            }
+          : sampleInput(rng, prev);
       prevInputs.set(slot, inp);
-      sess.tick(inp);
+      sess.tick(inp, simNowMs);
     }
     net.stepNetwork();
   }
@@ -339,6 +360,7 @@ export function runDstMatch(seed: number, scenario: DstScenario, opts: DstMatchO
   // Drain remaining in-flight packets with zero loss so all surviving peers settle to >= totalFrames
   net.setProfile({ baseLatencyFrames: 1, jitterFrames: 0, lossRate: 0 });
   for (let drain = 0; drain < 80; drain += 1) {
+    simNowMs += 1000 / 60;
     net.stepNetwork();
     let maxFrame = 0;
     for (const slot of activeSlots) {
@@ -351,20 +373,22 @@ export function runDstMatch(seed: number, scenario: DstScenario, opts: DstMatchO
       const core = cores.get(slot);
       if (!sess || !core) continue;
       if (core.getFrame() < targetFrame) {
-        sess.tick({ buttons: 0, lx: 0, ly: 0, cx: 0, cy: 0 });
+        sess.tick({ buttons: 0, lx: 0, ly: 0, cx: 0, cy: 0 }, simNowMs);
       }
     }
   }
   // Finalize any last-tick pending rollback replays and in-flight gap-ask repairs on all surviving peers
   for (let settle = 0; settle < 12; settle += 1) {
+    simNowMs += 1000 / 60;
     net.stepNetwork();
     for (const slot of activeSlots) {
       const sess = sessions.get(slot);
-      if (sess) sess.tick({ buttons: 0, lx: 0, ly: 0, cx: 0, cy: 0 });
+      if (sess) sess.tick({ buttons: 0, lx: 0, ly: 0, cx: 0, cy: 0 }, simNowMs);
     }
   }
   // Catch up any peer that throttled during settle while awaiting a 1-RTT gap-ask reply
   for (let sync = 0; sync < 40; sync += 1) {
+    simNowMs += 1000 / 60;
     net.stepNetwork();
     let maxFrame = 0;
     for (const slot of activeSlots) {
@@ -378,7 +402,7 @@ export function runDstMatch(seed: number, scenario: DstScenario, opts: DstMatchO
       if (!sess || !core) continue;
       if (core.getFrame() < maxFrame) {
         allCaughtUp = false;
-        sess.tick({ buttons: 0, lx: 0, ly: 0, cx: 0, cy: 0 });
+        sess.tick({ buttons: 0, lx: 0, ly: 0, cx: 0, cy: 0 }, simNowMs);
       }
     }
     if (allCaughtUp) break;
