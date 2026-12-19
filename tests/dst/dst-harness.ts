@@ -146,7 +146,7 @@ export function runDstMatch(seed: number, scenario: DstScenario, opts: DstMatchO
     cores.set(slot, core);
     transports.set(slot, tr);
     sessions.set(slot, sess);
-    prevInputs.set(slot, { buttons: 0, lx: 0, ly: 0, cx: 0, cy: 0 });
+    prevInputs.set(slot, NEUTRAL_INPUT);
   }
 
   let activeSlots = [...initialSlots];
@@ -310,10 +310,10 @@ export function runDstMatch(seed: number, scenario: DstScenario, opts: DstMatchO
       }
       // Seed neutral initial delay window for both slots on the new attempt
       for (let f = soloSnap.frame; f < soloSnap.frame + newDelay; f += 1) {
-        s0.tracker.recordInput(0, f, { buttons: 0, lx: 0, ly: 0, cx: 0, cy: 0 });
-        s0.tracker.recordInput(1, f, { buttons: 0, lx: 0, ly: 0, cx: 0, cy: 0 });
-        s1.tracker.recordInput(0, f, { buttons: 0, lx: 0, ly: 0, cx: 0, cy: 0 });
-        s1.tracker.recordInput(1, f, { buttons: 0, lx: 0, ly: 0, cx: 0, cy: 0 });
+        s0.tracker.recordInput(0, f, NEUTRAL_INPUT);
+        s0.tracker.recordInput(1, f, NEUTRAL_INPUT);
+        s1.tracker.recordInput(0, f, NEUTRAL_INPUT);
+        s1.tracker.recordInput(1, f, NEUTRAL_INPUT);
       }
       cores.set(0, core0);
       cores.set(1, core1);
@@ -337,7 +337,7 @@ export function runDstMatch(seed: number, scenario: DstScenario, opts: DstMatchO
       const sess = sessions.get(slot);
       if (!sess) continue;
       if ((cores.get(slot)?.getFrame() ?? 0) >= totalFrames) continue;
-      const prev = prevInputs.get(slot) ?? { buttons: 0, lx: 0, ly: 0, cx: 0, cy: 0 };
+      const prev = prevInputs.get(slot) ?? NEUTRAL_INPUT;
       const inp =
         opts.directedProfile === 'micro_nudge'
           ? {
@@ -376,7 +376,7 @@ export function runDstMatch(seed: number, scenario: DstScenario, opts: DstMatchO
       const core = cores.get(slot);
       if (!sess || !core) continue;
       if (core.getFrame() < targetFrame) {
-        sess.tick({ buttons: 0, lx: 0, ly: 0, cx: 0, cy: 0 }, simNowMs);
+        sess.tick(NEUTRAL_INPUT, simNowMs);
       }
     }
   }
@@ -386,7 +386,7 @@ export function runDstMatch(seed: number, scenario: DstScenario, opts: DstMatchO
     net.stepNetwork();
     for (const slot of activeSlots) {
       const sess = sessions.get(slot);
-      if (sess) sess.tick({ buttons: 0, lx: 0, ly: 0, cx: 0, cy: 0 }, simNowMs);
+      if (sess) sess.tick(NEUTRAL_INPUT, simNowMs);
     }
   }
   // Catch up any peer that throttled during settle while awaiting a 1-RTT gap-ask reply
@@ -405,7 +405,7 @@ export function runDstMatch(seed: number, scenario: DstScenario, opts: DstMatchO
       if (!sess || !core) continue;
       if (core.getFrame() < maxFrame) {
         allCaughtUp = false;
-        sess.tick({ buttons: 0, lx: 0, ly: 0, cx: 0, cy: 0 }, simNowMs);
+        sess.tick(NEUTRAL_INPUT, simNowMs);
       }
     }
     if (allCaughtUp) break;
