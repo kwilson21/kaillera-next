@@ -20,6 +20,7 @@ export interface CfSfuProxyContext {
   readonly sfuCredentialLimiter: SfuCredentialLimiter;
   readonly nowMs: () => number;
   readonly isProd?: boolean;
+  readonly trustedClientIpHeader?: string | undefined;
 }
 
 export function registerCfSfuProxyRoutes(app: Hono, ctx: CfSfuProxyContext): void {
@@ -177,7 +178,7 @@ export function registerCfSfuProxyRoutes(app: Hono, ctx: CfSfuProxyContext): voi
       'POST',
       c.req.param('subpath'),
       c.req.header('authorization'),
-      extractClientIp(c.req.raw.headers, isProd),
+      extractClientIp(c.req.raw.headers, isProd, ctx.trustedClientIpHeader),
       () => c.req.text(),
     ),
   );
@@ -186,7 +187,7 @@ export function registerCfSfuProxyRoutes(app: Hono, ctx: CfSfuProxyContext): voi
       'PUT',
       c.req.param('subpath'),
       c.req.header('authorization'),
-      extractClientIp(c.req.raw.headers, isProd),
+      extractClientIp(c.req.raw.headers, isProd, ctx.trustedClientIpHeader),
       () => c.req.text(),
     ),
   );

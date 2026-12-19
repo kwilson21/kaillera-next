@@ -166,6 +166,7 @@ export const ScreenshotJsonBodySchema = z
 
 export interface ObservabilityRouteDeps {
   readonly isProd?: boolean;
+  readonly trustedClientIpHeader?: string | undefined;
   readonly observabilityLimiter?: SlidingWindowLimiter;
   readonly observabilityReadDeadlineMs?: number;
 }
@@ -276,8 +277,8 @@ export function isMissingTableMessage(message: string): boolean {
   return /no such table/i.test(message);
 }
 
-export function obsClientIp(c: Context, isProd = false): string {
-  return extractClientIp(c.req.raw.headers, isProd);
+export function obsClientIp(c: Context, isProd = false, trustedHeader?: string | null): string {
+  return extractClientIp(c.req.raw.headers, isProd, trustedHeader);
 }
 
 export function isMatchIdForRoom(matchId: string, roomId: string): boolean {

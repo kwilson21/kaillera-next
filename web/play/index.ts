@@ -1,17 +1,17 @@
 import '../../shared/zod-jitless.ts';
 import { createAudioRingSab, SabAudioRing } from '../audio/sab-audio-ring.ts';
 import { createInputSab } from '../input/input-sab.ts';
+import { resolveWsUrl } from '../site/runtime-config.ts';
 import { DeferredSfuTransport } from '../transport/deferred-sfu-transport.ts';
 import { RoomWsClient, WS_CONNECT_DEADLINE_MS } from '../transport/room-ws-client.ts';
 import type { SfuProviderKind, SfuTransportAdapter } from '../transport/sfu-adapter.ts';
-import { queryPlayUiDom, wrapBrowserWebSocket } from './dom-bindings.ts';
-import { setShown } from './dom-visibility.ts';
+import { bootIsolatedPlay, handleUnsupportedPlayUi, queryPlayUiDom, wrapBrowserWebSocket } from './dom-bindings.ts';
 import { DEFAULT_AUTO_DELAY_FRAMES } from './auto-delay.ts';
 import { mountGamepadUiBinder } from './gamepad-ui-binder.ts';
 import * as hostReturn from './host-return-runtime.ts';
 import * as hostRom from './host-rom-info.ts';
 import type { HostSettingsBinderHandle } from './host-settings-binder.ts';
-import { parsePlayLaunchParams } from './launch-params.ts';
+import { parsePlayLaunchParams, type PlayLaunchParams } from './launch-params.ts';
 import { mountLiveEmulator, type LiveEmulatorHandle } from './live-emulator.ts';
 import { reportCopyStatusToast } from './clipboard.ts';
 import { withCoordinatedInputs } from './netsim-dev.ts';
@@ -40,10 +40,8 @@ export function recoverShellWait(shellBinder: ShellBinder | null, waitId: ShellW
   shellBinder?.dispatch({ type: getShellWait(waitId).recoveryEvent });
 }
 
-export { reportCopyStatusToast, fetchSfuCredentials };
-export { DeferredSfuTransport } from '../transport/deferred-sfu-transport.ts';
-export { parsePlayLaunchParams, type PlayLaunchParams } from './launch-params.ts';
-export type { MountedPlayApp, MountPlayV2Options } from './play-app-types.ts';
+export { reportCopyStatusToast, fetchSfuCredentials, DeferredSfuTransport, parsePlayLaunchParams };
+export type { PlayLaunchParams, MountedPlayApp, MountPlayV2Options };
 export async function createSfuTransport(
   provider: SfuProviderKind,
   localSlot: number,
@@ -71,23 +69,20 @@ export async function mountPlayV2Dom(
     !slice3Binders.support.verdict.supported &&
     launch.role === 'spectator' &&
     slice3Binders.support.verdict.canWatchInstead;
+  const s3Detail = slice3Binders.support.verdict.detail;
   if (!slice3Binders.support.verdict.supported) {
-    if (!watchOnly) {
-      [PLAY_IDS.overlay, PLAY_IDS.game, PLAY_IDS.gameLoading, PLAY_IDS.toolbar].forEach((id) =>
-        setShown(doc.getElementById(id), false),
-      );
-      elements.statusLine.textContent = slice3Binders.support.verdict.detail;
-      return null;
-    }
-    setShown(doc.getElementById(PLAY_IDS.unsupportedBrowser), false);
+    if (!handleUnsupportedPlayUi(doc, watchOnly, s3Detail, elements.statusLine)) return null;
   }
   const soloRequested = new URLSearchParams(search).get('solo') === '1';
+  const sfuProvider = new URLSearchParams(search).has('sfu')
+    ? launch.sfuProvider
+    : (opts.runtimeConfig?.sfuProvider ?? launch.sfuProvider);
   const identityPlan = hostReturn.resolveInitialIdentityPlan(search, launch, soloRequested);
   let [activePid, isLeaving] = [identityPlan.pid, false];
   const localHints = s3b.createLocalRosterHints();
   const goHome = opts.navigate ?? ((u: string) => globalThis.location?.replace?.(u));
   const fetchImpl = opts.fetchImpl ?? globalThis.fetch.bind(globalThis);
-  const wsUrl = `${globalThis.location.protocol === 'https:' ? 'wss:' : 'ws:'}//${globalThis.location.host}/api/v2/rooms/${encodeURIComponent(launch.roomId)}/ws`;
+  const wsUrl = resolveWsUrl(`/api/v2/rooms/${encodeURIComponent(launch.roomId)}/ws`, opts.runtimeConfig);
   const [inputSab, audioSab] = watchOnly ? [null, null] : [createInputSab(), createAudioRingSab(8192)];
   const [audioRing, transport] = [new SabAudioRing(audioSab), new DeferredSfuTransport()];
   const getPid = () => activePid;
@@ -114,6 +109,7 @@ export async function mountPlayV2Dom(
     search,
     roomId: launch.roomId,
     fetchImpl,
+    apiOrigin: opts.runtimeConfig?.apiOrigin,
     launchCoreBuildId: launch.coreBuildId,
     soloRequested,
     getReconnectToken: getTok,
@@ -155,8 +151,9 @@ export async function mountPlayV2Dom(
       return activePid;
     },
     role: launch.role,
-    sfuProvider: launch.sfuProvider,
+    sfuProvider,
     fetchImpl,
+    runtimeConfig: opts.runtimeConfig,
     transport,
     playTransport,
     getReconnectToken: () => wsClientRef?.getReconnectToken() ?? null,
@@ -285,7 +282,7 @@ export async function mountPlayV2Dom(
     getLocalPid: () => activePid,
     origin,
     roomCode: launch.roomId,
-    sfuProvider: launch.sfuProvider,
+    sfuProvider,
     getPeerRttMs: (slot) => coordinator.getRttMs(slot),
     getInputType: () => (gamepadUi?.vgpRuntime.getSnapshot().visible ? 'Touch' : hasPad() ? 'Gamepad' : 'Keyboard'),
     getResyncCount: () => resyncCount,
@@ -353,7 +350,7 @@ export async function mountPlayV2Dom(
     compatSupported: slice3Binders.support.verdict.supported || watchOnly,
     origin,
     roomCode: launch.roomId,
-    sfuProvider: launch.sfuProvider,
+    sfuProvider,
     onCopyStatus: (msg) => reportCopyStatusToast(msg, (text) => viewModel?.setStatusMessage(text), noticesBinder),
     onScreenChange: (s, l) => {
       void [noticesBinder.placeNotices(l), playSiteChrome?.feedback.syncVisibility(), chromeRuntime?.syncScreen(s)];
@@ -394,7 +391,7 @@ export async function mountPlayV2Dom(
   const unsubUiBanners = hostReturn.subscribeUiBanners(viewModel, () => shellBinder);
   const getDelay = () => liveEmulator?.getAutoDelayFrames?.() ?? DEFAULT_AUTO_DELAY_FRAMES;
   hostSettingsBinder = hostReturn.bindSettings(doc, opts.storage, shellBinder, getDelay, () => wsClientRef);
-  const siteRest = { fetchImpl: opts.fetchImpl, localPid: activePid, getLatestView: () => controller.getLatestView() };
+  const siteRest = { fetchImpl, localPid: activePid, getLatestView: () => controller.getLatestView() };
   playSiteChrome = s3b.mountPlaySiteChrome({ ...shared, ...siteRest });
   let viewportBinder: ViewportBinderHandle | null = null;
   const stage = doc.getElementById(PLAY_IDS.stage);
@@ -473,8 +470,15 @@ export async function mountPlayV2Dom(
     ac.abort();
     [unbindBeforeUnload, unsubUiBanners, unbindDom, disposeActive].forEach((f) => f());
     slice3Binders.dispose();
-    [playSiteChrome, hostSettingsBinder, matchSaveRuntime, s6Binders].forEach(bye);
-    [shellBinder, noticesBinder, viewportBinder].forEach(bye);
+    [
+      playSiteChrome,
+      hostSettingsBinder,
+      matchSaveRuntime,
+      s6Binders,
+      shellBinder,
+      noticesBinder,
+      viewportBinder,
+    ].forEach(bye);
     controller.close();
   };
   return {
@@ -491,8 +495,4 @@ export async function mountPlayV2Dom(
   };
 }
 
-const bootPlayV2 = () => void mountPlayV2Dom(document);
-if (typeof document !== 'undefined') {
-  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', bootPlayV2);
-  else bootPlayV2();
-}
+if (typeof document !== 'undefined') bootIsolatedPlay(mountPlayV2Dom);

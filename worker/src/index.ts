@@ -116,18 +116,23 @@ export function createWorkerApp(deps: WorkerAppDeps): Hono {
   const maxRooms = deps.maxRooms ?? MAX_ROOMS;
   const siteDeps = { ...deps, routeLimiters };
 
-  const clientIpOf = (headers: Headers): string => extractClientIp(headers, deps.isProd);
+  const clientIpOf = (headers: Headers): string => extractClientIp(headers, deps.isProd, deps.trustedClientIpHeader);
+  const corsAllowedOrigins = [...new Set([...(deps.allowedCorsOrigins ?? []), ...(deps.allowedWsOrigins ?? [])])];
 
   const app = new Hono();
 
   // Global D3 & D17 security headers, strict API CORS, and no-store cache middleware
   app.use('*', async (c, next) => {
     const url = new URL(c.req.url);
-    const isCorsPath = url.pathname.startsWith('/api/') || url.pathname === '/list';
+    const isCorsPath =
+      url.pathname.startsWith('/api/') ||
+      url.pathname === '/list' ||
+      url.pathname === '/health' ||
+      url.pathname.startsWith('/room/') ||
+      url.pathname.startsWith('/admin/api/');
     const reqOrigin = c.req.header('origin') ?? null;
-    const allowedOrigins = deps.allowedWsOrigins ?? [];
     const corsOrigin =
-      isCorsPath && reqOrigin && (reqOrigin === url.origin || isAllowedWsOrigin(reqOrigin, allowedOrigins))
+      isCorsPath && reqOrigin && (reqOrigin === url.origin || isAllowedWsOrigin(reqOrigin, corsAllowedOrigins))
         ? reqOrigin
         : null;
     if (isCorsPath && c.req.method === 'OPTIONS') {
@@ -388,6 +393,7 @@ export function createWorkerApp(deps: WorkerAppDeps): Hono {
     isProd: deps.isProd,
     lobby: deps.lobby,
   };
+  if (deps.trustedClientIpHeader) adminRouteDeps.trustedClientIpHeader = deps.trustedClientIpHeader;
   if (deps.db) adminRouteDeps.db = deps.db;
   if (deps.krecBucket) adminRouteDeps.krecBucket = deps.krecBucket;
   if (deps.adminMaxFailures !== undefined) adminRouteDeps.adminMaxFailures = deps.adminMaxFailures;
@@ -401,6 +407,7 @@ export function createWorkerApp(deps: WorkerAppDeps): Hono {
     sfuCredentialLimiter,
     nowMs,
     isProd: deps.isProd,
+    trustedClientIpHeader: deps.trustedClientIpHeader,
   });
   registerOgPreviewRoutes(app, deps, nowMs);
   registerV2SeoRoutes(app, deps);

@@ -1,4 +1,9 @@
 import { z } from '../../../shared/zod-jitless.ts';
+import {
+  mintFallbackTurnServers,
+  normalizeFallbackTurnConfig,
+  type NormalizedFallbackTurnConfig,
+} from './turn-fallback.ts';
 
 export interface IceServerConfig {
   readonly urls: string | readonly string[];
@@ -38,6 +43,10 @@ export interface TurnBrokerConfig {
   readonly cfTurnKeyId?: string | undefined;
   readonly cfTurnApiToken?: string | undefined;
   readonly stunUrls?: readonly string[] | undefined;
+  readonly fallbackTurnUrls?: readonly string[] | undefined;
+  readonly fallbackTurnSecret?: string | undefined;
+  readonly fallbackTurnUsername?: string | undefined;
+  readonly fallbackTurnCredential?: string | undefined;
   readonly ttlSec?: number | undefined;
   readonly timeoutMs?: number | undefined;
   readonly errorBackoffMs?: number | undefined;
@@ -147,6 +156,7 @@ export class TurnCredentialBroker {
   private readonly cfTurnKeyId: string | null;
   private readonly cfTurnApiToken: string | null;
   private readonly stunFallback: readonly IceServerConfig[];
+  private readonly fallbackTurn: NormalizedFallbackTurnConfig | null;
   private readonly ttlSec: number;
   private readonly timeoutMs: number;
   private readonly cacheTtlMs: number;
@@ -165,6 +175,12 @@ export class TurnCredentialBroker {
     this.cfTurnKeyId = cfg.cfTurnKeyId && cfg.cfTurnKeyId.trim().length > 0 ? cfg.cfTurnKeyId.trim() : null;
     this.cfTurnApiToken = cfg.cfTurnApiToken && cfg.cfTurnApiToken.trim().length > 0 ? cfg.cfTurnApiToken.trim() : null;
     this.stunFallback = validateStunFallbackUrls(cfg.stunUrls);
+    this.fallbackTurn = normalizeFallbackTurnConfig({
+      urls: cfg.fallbackTurnUrls,
+      hmacSecret: cfg.fallbackTurnSecret,
+      username: cfg.fallbackTurnUsername,
+      credential: cfg.fallbackTurnCredential,
+    });
     this.ttlSec =
       cfg.ttlSec !== undefined && Number.isFinite(cfg.ttlSec) && cfg.ttlSec > 0
         ? Math.floor(cfg.ttlSec)
@@ -188,8 +204,16 @@ export class TurnCredentialBroker {
     return this.isTurnConfigured() || this.stunFallback.length > 0;
   }
 
-  isTurnConfigured(): boolean {
+  isCloudflareTurnConfigured(): boolean {
     return this.cfTurnKeyId !== null && this.cfTurnApiToken !== null;
+  }
+
+  isFallbackTurnConfigured(): boolean {
+    return this.fallbackTurn !== null;
+  }
+
+  isTurnConfigured(): boolean {
+    return this.isCloudflareTurnConfigured() || this.isFallbackTurnConfigured();
   }
 
   getStunFallback(): readonly IceServerConfig[] {
@@ -218,10 +242,6 @@ export class TurnCredentialBroker {
       this.cache.delete(customIdentifier);
     }
 
-    if (nowMs < this.backoffUntilMs) {
-      return { iceServers: this.stunFallback, turnDegraded: true };
-    }
-
     const inflight = this.inFlightMints.get(customIdentifier);
     if (inflight) return inflight;
 
@@ -229,11 +249,24 @@ export class TurnCredentialBroker {
       return { iceServers: this.stunFallback, turnDegraded: true };
     }
 
+    if (nowMs < this.backoffUntilMs) {
+      if (this.fallbackTurn !== null) return this.mintAndCacheFallback(customIdentifier, nowMs);
+      return { iceServers: this.stunFallback, turnDegraded: true };
+    }
+
     const mintPromise = (async (): Promise<IceServersWithTtlResult> => {
+      if (!this.isCloudflareTurnConfigured() && this.fallbackTurn !== null) {
+        try {
+          return await this.mintAndCacheFallback(customIdentifier, nowMs);
+        } finally {
+          this.inFlightMints.delete(customIdentifier);
+        }
+      }
       try {
         const minted = await this.mintFromCloudflareTurn(customIdentifier);
         if (minted.length === 0) {
           this.backoffUntilMs = nowMs + this.errorBackoffMs;
+          if (this.fallbackTurn !== null) return await this.mintAndCacheFallback(customIdentifier, nowMs);
           return { iceServers: this.stunFallback, turnDegraded: true };
         }
         this.backoffUntilMs = 0;
@@ -244,6 +277,7 @@ export class TurnCredentialBroker {
         return { iceServers: minted, ttlSec: Math.max(1, this.ttlSec) };
       } catch (err) {
         this.backoffUntilMs = nowMs + this.errorBackoffMs;
+        if (this.fallbackTurn !== null) return await this.mintAndCacheFallback(customIdentifier, nowMs);
         throw err;
       } finally {
         this.inFlightMints.delete(customIdentifier);
@@ -282,6 +316,18 @@ export class TurnCredentialBroker {
       }
     }
     this.cache.set(key, { iceServers, expiresAtMs, credentialExpiresAtMs });
+  }
+
+  private async mintAndCacheFallback(customIdentifier: string, nowMs: number): Promise<IceServersWithTtlResult> {
+    if (!this.fallbackTurn) return { iceServers: this.stunFallback, turnDegraded: true };
+    const fallbackServers = await mintFallbackTurnServers(this.fallbackTurn, customIdentifier, nowMs, this.ttlSec);
+    if (fallbackServers.length === 0) return { iceServers: this.stunFallback, turnDegraded: true };
+    const merged = [...this.stunFallback, ...fallbackServers].slice(0, MAX_ICE_SERVERS);
+    const credentialExpiresAtMs = nowMs + this.ttlSec * 1000;
+    if (this.cacheTtlMs > 0) {
+      this.storeInCache(customIdentifier, merged, nowMs + this.cacheTtlMs, credentialExpiresAtMs, nowMs);
+    }
+    return { iceServers: merged, ttlSec: Math.max(1, this.ttlSec) };
   }
 
   private async mintFromCloudflareTurn(customIdentifier: string): Promise<readonly IceServerConfig[]> {

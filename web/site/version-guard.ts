@@ -155,6 +155,15 @@ export function startVersionGuard(opts: VersionGuardOptions): VersionGuardHandle
         aborted,
       ]);
       if (!res.ok) return null;
+      const pageOrigin =
+        loc && 'origin' in loc && typeof loc.origin === 'string' ? loc.origin : (globalThis.location?.origin ?? '');
+      if (pageOrigin && res.url) {
+        try {
+          if (new URL(res.url).origin !== pageOrigin) return null;
+        } catch {
+          return null;
+        }
+      }
       const raw = await Promise.race([res.text(), aborted]);
       return parseVersionJson(raw);
     } catch {

@@ -1,3 +1,4 @@
+import { resolveApiUrl } from '../site/runtime-config.ts';
 import {
   buildSessionLogsPayload,
   cleanEndedBy,
@@ -268,8 +269,9 @@ export function createObservabilityBatcher(opts: ObservabilityBatcherOptions): O
 
     const tryBeacon = (): boolean => {
       if (!sendBeacon || typeof Blob !== 'function') return false;
+      const beaconUrl = opts.apiOrigin ? resolveApiUrl(url, { apiOrigin: opts.apiOrigin, wsOrigin: '' }) : url;
       try {
-        return sendBeacon(url, new Blob([beaconJson], { type: 'application/json' }));
+        return sendBeacon(beaconUrl, new Blob([beaconJson], { type: 'application/json' }));
       } catch {
         return false;
       }

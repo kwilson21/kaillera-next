@@ -79,6 +79,18 @@ await Promise.all([
     legalComments: 'none',
     logLevel: 'info',
   }),
+  build({
+    absWorkingDir: root,
+    entryPoints: ['web/site/coi-sw.ts'],
+    outfile: 'web/static/dist/coi-sw.js',
+    bundle: true,
+    format: 'esm',
+    platform: 'browser',
+    target: 'es2022',
+    minify: true,
+    legalComments: 'none',
+    logLevel: 'info',
+  }),
 ]);
 
 // Stage clean Cloudflare Worker static assets into web/dist/ (matching worker/wrangler.jsonc).
@@ -93,6 +105,7 @@ cpSync(
   resolve(root, 'web/static/dist/sab-worklet-processor.js'),
   resolve(workerAssetsDir, 'audio/sab-worklet-processor.js'),
 );
+cpSync(resolve(root, 'web/static/dist/coi-sw.js'), resolve(workerAssetsDir, 'coi-sw.js'));
 
 // Preserve original kaillera-next visual assets (landing.css, play.css, fonts, icons) in Worker Assets.
 for (const staticAsset of [
@@ -183,5 +196,109 @@ if (existsSync(coreDistDir)) {
       mkdirSync(resolve(workerAssetsDir, 'core'), { recursive: true });
       cpSync(srcAbs, resolve(workerAssetsDir, 'core', name));
     }
+  }
+}
+
+// Optional GitHub Pages standby staging (activated strictly when KN_GH_PAGES_DIR is set).
+const ghPagesDirRaw = process.env.KN_GH_PAGES_DIR?.trim() ?? '';
+if (ghPagesDirRaw.length > 0) {
+  const ghPagesDir = resolve(root, ghPagesDirRaw);
+  if (ghPagesDir === root || ghPagesDir === '/' || ghPagesDir === resolve(root, '..')) {
+    throw new Error(`Refusing unsafe KN_GH_PAGES_DIR target: ${ghPagesDir}`);
+  }
+  rmSync(ghPagesDir, { recursive: true, force: true });
+  mkdirSync(ghPagesDir, { recursive: true });
+  cpSync(workerAssetsDir, ghPagesDir, { recursive: true });
+
+  const pageRoutes = [
+    ['landing/landing-v2.html', 'index.html'],
+    ['play/play-v2.html', 'play.html'],
+    ['play/play-v2.html', 'play/index.html'],
+    ['join.html', 'join.html'],
+    ['join.html', 'join/index.html'],
+    ['demo/lab.html', 'demo.html'],
+    ['demo/lab.html', 'demo/index.html'],
+    ['privacy.html', 'privacy.html'],
+    ['privacy.html', 'privacy/index.html'],
+    ['admin/admin-v2.html', 'admin.html'],
+    ['admin/admin-v2.html', 'admin/index.html'],
+    ['static/error-v2.html', 'error.html'],
+    ['static/error-v2.html', '404.html'],
+    ['static/apple-touch-icon.png', 'apple-touch-icon.png'],
+    ['static/favicon.svg', 'favicon.svg'],
+  ];
+  const ghPagesMetaTags =
+    '<meta name="kn-runtime-config" content="/runtime-config.json" />\n' +
+    '    <meta name="kn-coi-sw" content="/coi-sw.js" />\n';
+  for (const [srcRel, dstRel] of pageRoutes) {
+    const srcAbs = resolve(workerAssetsDir, srcRel);
+    const dstAbs = resolve(ghPagesDir, dstRel);
+    if (existsSync(srcAbs)) {
+      mkdirSync(resolve(dstAbs, '..'), { recursive: true });
+      if (dstRel.endsWith('.html')) {
+        const html = readFileSync(srcAbs, 'utf8');
+        const injected = html.includes('</head>') ? html.replace('</head>', `    ${ghPagesMetaTags}  </head>`) : html;
+        writeFileSync(dstAbs, injected);
+      } else {
+        cpSync(srcAbs, dstAbs);
+      }
+    }
+  }
+
+  writeFileSync(resolve(ghPagesDir, '.nojekyll'), '');
+  writeFileSync(
+    resolve(ghPagesDir, 'robots.txt'),
+    'User-agent: *\nAllow: /\nDisallow: /play\nDisallow: /admin\nDisallow: /demo\n',
+  );
+
+  const cfgPath = resolve(root, process.env.KN_RUNTIME_CONFIG_FILE ?? 'deploy/openorange/failover-state.json');
+  const rawCfg = JSON.parse(readFileSync(cfgPath, 'utf8'));
+  const validOrigin = (val, protos) => {
+    if (typeof val !== 'string') return false;
+    if (val === '') return true;
+    try {
+      const u = new URL(val);
+      const expected = `${u.protocol}//${u.host}`;
+      const isLoopback =
+        u.hostname === 'localhost' || u.hostname === '127.0.0.1' || u.hostname === '[::1]' || u.hostname === '::1';
+      return (
+        (u.origin === val || expected === val) &&
+        (u.pathname === '/' || u.pathname === '') &&
+        u.search === '' &&
+        u.hash === '' &&
+        u.username === '' &&
+        u.password === '' &&
+        (u.protocol === protos[0] || (u.protocol === protos[1] && isLoopback))
+      );
+    } catch {
+      return false;
+    }
+  };
+  if (
+    !rawCfg ||
+    typeof rawCfg !== 'object' ||
+    !validOrigin(rawCfg.apiOrigin ?? '', ['https:', 'http:']) ||
+    !validOrigin(rawCfg.wsOrigin ?? '', ['wss:', 'ws:'])
+  ) {
+    throw new Error(`Invalid runtime config in ${cfgPath}`);
+  }
+  const runtimeCfg = {
+    apiOrigin: rawCfg.apiOrigin ?? '',
+    wsOrigin: rawCfg.wsOrigin ?? '',
+  };
+  if (typeof rawCfg.activeTarget === 'string' && rawCfg.activeTarget.length > 0) {
+    runtimeCfg.activeTarget = rawCfg.activeTarget;
+  }
+  if (rawCfg.sfuProvider === 'cloudflare-realtime' || rawCfg.sfuProvider === 'livekit') {
+    runtimeCfg.sfuProvider = rawCfg.sfuProvider;
+  }
+  writeFileSync(resolve(ghPagesDir, 'runtime-config.json'), `${JSON.stringify(runtimeCfg, null, 2)}\n`);
+
+  const cname = process.env.KN_GH_PAGES_CNAME?.trim() ?? '';
+  if (cname.length > 0) {
+    if (!/^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$/i.test(cname) || cname.includes('..')) {
+      throw new Error(`Invalid KN_GH_PAGES_CNAME: ${cname}`);
+    }
+    writeFileSync(resolve(ghPagesDir, 'CNAME'), `${cname}\n`);
   }
 }

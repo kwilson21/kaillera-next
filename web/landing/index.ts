@@ -1,3 +1,4 @@
+import { createRuntimeFetch, loadOptionalRuntimeConfig } from '../site/runtime-config.ts';
 import { mountSiteChrome } from '../site/site-chrome.ts';
 import { openCreateRoomDialog } from './create-room-dialog.ts';
 import { createBoardRenderer, createHostReturnController } from './landing-board.ts';
@@ -69,6 +70,7 @@ export function mountLandingV2Dom(doc: LandingDocument, opts: LandingOptions = {
   const random = opts.random ?? (() => Math.random());
   const deadlineMs = opts.deadlineMs ?? REQUEST_DEADLINE_MS;
   const api = doc.querySelector('meta[name="kn-api"]')?.getAttribute('content') ?? '';
+  const frameApi = api || opts.apiOrigin || '';
   const sfu = parseSfuChoice(loc.search);
   const reduce =
     opts.reducedMotion ??
@@ -118,7 +120,7 @@ export function mountLandingV2Dom(doc: LandingDocument, opts: LandingOptions = {
     }, CREATE_ERROR_TOAST_MS);
   };
 
-  const board = createBoardRenderer({ doc, $, api, sfu, reduce, now, later });
+  const board = createBoardRenderer({ doc, $, api, frameApi, sfu, reduce, now, later });
   $('host-timeout-notice').hidden = new URLSearchParams(loc.search).get('roomEnded') !== 'host-timeout';
   const hostReturns = createHostReturnController({
     doc,
@@ -458,10 +460,17 @@ export function mountLandingV2Dom(doc: LandingDocument, opts: LandingOptions = {
 }
 
 if (typeof document !== 'undefined') {
-  const start = (): void => {
-    void mountLandingV2Dom(wrapBrowserDocument(document));
-    void mountSiteChrome({ doc: document });
+  const start = async (): Promise<void> => {
+    const baseFetch = globalThis.fetch.bind(globalThis);
+    const runtimeConfig = await loadOptionalRuntimeConfig(baseFetch);
+    const fetchImpl = createRuntimeFetch(baseFetch, runtimeConfig);
+    void mountLandingV2Dom(wrapBrowserDocument(document), {
+      fetchImpl,
+      apiOrigin: runtimeConfig.apiOrigin,
+    });
+    void mountSiteChrome({ doc: document, fetchImpl });
   };
-  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start, { once: true });
-  else start();
+  if (document.readyState === 'loading')
+    document.addEventListener('DOMContentLoaded', () => void start(), { once: true });
+  else void start();
 }

@@ -87,6 +87,11 @@ test-results/
 # Wrangler local dev state
 .wrangler/
 dist-landing/
+dist-gh-pages/
+
+# OpenOrange local dev state
+.open-orange/
+worker/.open-orange/
 
 # Apalache working files from `quint verify`
 _apalache-out/
