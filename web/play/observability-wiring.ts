@@ -1,5 +1,10 @@
 import type { RoomView, TrainingConsentStatus } from '../../shared/protocol/room-schemas.ts';
 import type { GameplayQualitySummary } from '../netcode/gameplay-quality.ts';
+import {
+  classifyStatusFromGameplayQuality,
+  NetworkQualityHysteresis,
+  type NetworkQualityStatus,
+} from '../netcode/network-quality.ts';
 import type { TransportAdapter } from '../netcode/transport-iface.ts';
 import { createKrecRuntime } from './krec-runtime.ts';
 import { mountMatchHistoryBinder, type MatchHistoryBinderHandle } from './match-history-binder.ts';
@@ -73,6 +78,9 @@ export function mountPlayObservability(opts: PlayObservabilityOptions): PlayObse
   let firstDivergenceFrame: number | null = null;
   let lastCleanFrame: number | null = null;
   let latestGameplayQuality: GameplayQualitySummary | null = null;
+  let latestNetworkQuality: NetworkQualityStatus = 'unknown';
+  let lastGqiWindowKey = '';
+  const qualityHysteresis = new NetworkQualityHysteresis();
 
   const rawUa = opts.userAgent ?? (typeof navigator !== 'undefined' ? navigator.userAgent : undefined);
   const batcher = createObservabilityBatcher({
@@ -149,19 +157,8 @@ export function mountPlayObservability(opts: PlayObservabilityOptions): PlayObse
       playerName: opts.getPlayerName?.(),
       mode: activeView.mode,
       summary: {
-        gameplayQuality: {
-          version: gq.version,
-          score: gq.score,
-          durationMs: gq.durationMs,
-          forwardTicks: gq.forwardTicks,
-          profiledTicks: gq.profiledTicks,
-          forwardTps: gq.forwardTps,
-          applicationRttMs: gq.applicationRttMs,
-          forwardGapP95Ms: gq.forwardGapP95Ms,
-          inputStallShare: gq.inputStallShare,
-          replayStepsPerForwardTick: gq.replayStepsPerForwardTick,
-          meanNormalStepMs: gq.meanNormalStepMs,
-        },
+        networkQuality: latestNetworkQuality,
+        gameplayQuality: { ...gq },
       },
     });
   };
@@ -263,6 +260,9 @@ export function mountPlayObservability(opts: PlayObservabilityOptions): PlayObse
         firstDivergenceFrame = null;
         lastCleanFrame = null;
         latestGameplayQuality = null;
+        latestNetworkQuality = 'unknown';
+        lastGqiWindowKey = '';
+        qualityHysteresis.reset();
         const matchId = matchIdFor(view.attemptId);
         const playerCount = Math.max(1, view.seats.filter((s) => s.pid !== null).length);
         batcher.setSessionContext({
@@ -353,7 +353,15 @@ export function mountPlayObservability(opts: PlayObservabilityOptions): PlayObse
       }
       rollbacks = stats.rollbacks;
       if (stats.predictions !== undefined) predictions = stats.predictions;
-      if (stats.gameplayQuality) latestGameplayQuality = stats.gameplayQuality;
+      if (stats.gameplayQuality) {
+        const gq = stats.gameplayQuality;
+        latestGameplayQuality = gq;
+        const windowKey = `${gq.durationMs}:${gq.forwardTicks}:${gq.profiledTicks}`;
+        if (windowKey !== lastGqiWindowKey && gq.durationMs >= 5000 && gq.forwardTicks >= 120) {
+          lastGqiWindowKey = windowKey;
+          latestNetworkQuality = qualityHysteresis.update(classifyStatusFromGameplayQuality(gq));
+        }
+      }
       pushMetricsSnapshot();
     },
     onStalled(waitingSlots, elapsedMs) {

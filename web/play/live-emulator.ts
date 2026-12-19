@@ -62,9 +62,12 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
     return `Running ${info.rom.name} (${players === 1 ? 'Solo 0f' : `${players}P ${mode} ${info.delayFrames}f`})`;
   };
 
-  const getPeerRttMs = (slot: number): number | null => autoDelay.readConnectedPeerRttMs(transport, slot);
-  const getAutoDelayFrames = () =>
-    autoDelay.computeAutoDelayFrames(controller.getLatestView(), controller.getLocalSlot(), getPeerRttMs);
+  const rttMeter = autoDelay.createPeerRttMeter(
+    transport,
+    () => controller.getLatestView(),
+    () => controller.getLocalSlot(),
+  );
+  const { getAutoDelayFrames } = rttMeter;
 
   let neuralEnabled = neuralWeights.loadNeuralPredictionEnabled(opts.storage);
   if (optNeural) optNeural.checked = neuralEnabled;
@@ -130,12 +133,7 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
       case 'stats': {
         if (perfReadout) perfReadout.textContent = `${msg.fps} FPS · Frame ${msg.frame} · Rollbacks ${msg.rollbacks}`;
         if (nativePause !== null) broadcastStreamingPause(nativePause);
-        const gameplayQuality = autoDelay.finalizeStatsGameplayQuality(
-          msg.gameplayQuality,
-          controller.getLatestView(),
-          controller.getLocalSlot(),
-          getPeerRttMs,
-        );
+        const gameplayQuality = rttMeter.finalizeStatsGameplayQuality(msg.gameplayQuality);
         opts.onStats?.({
           fps: msg.fps,
           frame: msg.frame,
@@ -320,7 +318,7 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
     const mode = hostModeToGameMode(modeSelect?.value, controller.getLatestView()?.mode ?? 'rollback');
     delayEffective.textContent = autoDelay.formatEffectiveDelayText(
       delayAuto?.checked ?? true,
-      getAutoDelayFrames(),
+      getAutoDelayFrames(mode),
       Number(delaySelect?.value ?? 1),
       mode,
     );
@@ -361,7 +359,7 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
       const view = controller.getLatestView();
       const mode = hostModeToGameMode(modeSelect?.value, view?.mode ?? 'rollback');
       const players = connectedPlayerCount(view);
-      const delay = delayForStart(players, delayAuto?.checked ? String(getAutoDelayFrames()) : delaySelect?.value);
+      const delay = delayForStart(players, delayAuto?.checked ? String(getAutoDelayFrames(mode)) : delaySelect?.value);
       controller.startAttempt({ mode, delay, romSha256: rom.sha256, sessionSaveHash: null });
       const modeLabel = mode === 'lockstep' ? 'classic' : mode;
       onStatus(`Starting ${players}P ${modeLabel} match (delay ${delay}f)…`);
