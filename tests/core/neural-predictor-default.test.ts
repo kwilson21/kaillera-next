@@ -120,6 +120,103 @@ int main(void) {
   assert(!kn_rb_load_neural_weights(&eng_a, weights, KN_NEURAL_WEIGHT_WORDS));
   assert(!kn_neural_predictor_has_weights(&eng_a.neural_predictor));
 
+  /* 7. Kinematic extrapolation (action 0 reachable), adaptive stick rail, and per-slot reset. */
+  int32_t extrap_weights[KN_NEURAL_WEIGHT_WORDS];
+  build_synthetic_weights(extrap_weights, 0); /* Action 0: extrap main stick, extrap C-stick, hold buttons */
+  assert(kn_rb_load_neural_weights(&eng_a, extrap_weights, KN_NEURAL_WEIGHT_WORDS));
+  assert(kn_rb_load_neural_weights(&eng_b, extrap_weights, KN_NEURAL_WEIGHT_WORDS));
+  kn_neural_predictor_reset_history(&eng_a.neural_predictor);
+  kn_neural_predictor_reset_history(&eng_b.neural_predictor);
+  kn_input_t r0 = {0x0000u, 10, 0, 0, 0};
+  kn_input_t r1 = {0x0000u, 20, 0, 0, 0};
+  kn_neural_predictor_observe(&eng_a.neural_predictor, 1, 20, r0);
+  kn_neural_predictor_observe(&eng_a.neural_predictor, 1, 21, r1);
+  kn_neural_predictor_observe(&eng_b.neural_predictor, 1, 20, r0);
+  kn_neural_predictor_observe(&eng_b.neural_predictor, 1, 21, r1);
+  /* 2 frames ahead at +10/frame -> exact 20 + 20 = 40 (old delta/2 formula gave 25). */
+  kn_input_t p_ramp_a = kn_neural_predictor_eval(&eng_a.neural_predictor, 1, 23, r1);
+  kn_input_t p_ramp_b = kn_neural_predictor_eval(&eng_b.neural_predictor, 1, 23, r1);
+  assert(kn_inputs_equal(p_ramp_a, p_ramp_b));
+  assert(p_ramp_a.lx == 40 && p_ramp_a.ly == 0);
+  /* Adaptive rail: holding 80 across 2 contiguous frames learns rail=80 and clamps extrapolation. */
+  kn_input_t rail_hold = {0x0000u, 80, 0, 0, 0};
+  kn_neural_predictor_observe(&eng_a.neural_predictor, 1, 22, rail_hold);
+  kn_neural_predictor_observe(&eng_a.neural_predictor, 1, 23, rail_hold);
+  kn_input_t r_jump = {0x0000u, 70, 0, 0, 0};
+  kn_neural_predictor_observe(&eng_a.neural_predictor, 1, 24, r_jump);
+  kn_neural_predictor_observe(&eng_a.neural_predictor, 1, 25, rail_hold);
+  assert(eng_a.neural_predictor.stick_rail[1] == 80);
+  assert(kn_neural_predictor_eval(&eng_a.neural_predictor, 1, 28, rail_hold).lx == 80);
+  /* Startup guard: frames < 4 (or cold prev_frame < 0) stay on repeat-last. */
+  kn_neural_predictor_reset_slot(&eng_a.neural_predictor, 2);
+  kn_neural_predictor_observe(&eng_a.neural_predictor, 2, 2, r0);
+  kn_neural_predictor_observe(&eng_a.neural_predictor, 2, 3, r1);
+  assert(kn_inputs_equal(kn_neural_predictor_eval(&eng_a.neural_predictor, 2, 4, r1), r1));
+  /* Per-player button hold habit EMA updates when a button hold ends and resets per slot. */
+  kn_input_t b_on = {0x8000u, 0, 0, 0, 0};
+  kn_input_t b_off = {0x0000u, 0, 0, 0, 0};
+  for (int f = 10; f < 16; f += 1) kn_neural_predictor_observe(&eng_a.neural_predictor, 2, f, b_on);
+  kn_neural_predictor_observe(&eng_a.neural_predictor, 2, 16, b_off);
+  assert(eng_a.neural_predictor.btn_mean_n[2] == 1);
+  assert(eng_a.neural_predictor.btn_mean_q4[2] == 6 * 16);
+  kn_neural_predictor_reset_slot(&eng_a.neural_predictor, 2);
+  assert(eng_a.neural_predictor.btn_mean_n[2] == 0);
+  assert(eng_a.neural_predictor.btn_mean_q4[2] == 0);
+
+  /* Neutral/idle contiguous frames must never inflate hold counters or habit EMA. */
+  kn_input_t idle = {0x0000u, 0, 0, 0, 0};
+  for (int f = 10; f < 20; f += 1) kn_neural_predictor_observe(&eng_a.neural_predictor, 2, f, idle);
+  assert(eng_a.neural_predictor.btn_hold[2] == 0);
+  assert(eng_a.neural_predictor.stick_hold[2] == 0);
+  assert(eng_a.neural_predictor.cstick_hold[2] == 0);
+  assert(eng_a.neural_predictor.btn_mean_q4[2] == 0);
+
+  /* Multi-sample button EMA update (first=6, second=2 -> 6*16 + (2*16 - 6*16)/4 = 80). */
+  for (int f = 20; f < 26; f += 1) kn_neural_predictor_observe(&eng_a.neural_predictor, 2, f, b_on);
+  kn_neural_predictor_observe(&eng_a.neural_predictor, 2, 26, b_off);
+  kn_neural_predictor_observe(&eng_a.neural_predictor, 2, 27, b_on);
+  kn_neural_predictor_observe(&eng_a.neural_predictor, 2, 28, b_on);
+  kn_neural_predictor_observe(&eng_a.neural_predictor, 2, 29, b_off);
+  assert(eng_a.neural_predictor.btn_mean_n[2] == 2);
+  assert(eng_a.neural_predictor.btn_mean_q4[2] == 80);
+
+  /* Negative -128 stick rail clamps stick_rail <= 127 and gap > 1 ignores rail/EMA update. */
+  kn_neural_predictor_reset_slot(&eng_a.neural_predictor, 2);
+  kn_input_t neg_max = {0x0000u, -128, 0, 0, 0};
+  kn_neural_predictor_observe(&eng_a.neural_predictor, 2, 10, neg_max);
+  kn_neural_predictor_observe(&eng_a.neural_predictor, 2, 11, neg_max);
+  assert(eng_a.neural_predictor.stick_rail[2] == 127);
+  /* Gap > 1 resets hold counters and does not update button EMA. */
+  kn_neural_predictor_observe(&eng_a.neural_predictor, 2, 15, b_on);
+  kn_neural_predictor_observe(&eng_a.neural_predictor, 2, 19, b_off);
+  assert(eng_a.neural_predictor.btn_mean_n[2] == 0);
+  assert(eng_a.neural_predictor.btn_hold[2] == 0);
+
+  /* Score margin boundary: KN_NEURAL_SCORE_MARGIN - 1 falls back; KN_NEURAL_SCORE_MARGIN activates. */
+  int32_t margin_w[KN_NEURAL_WEIGHT_WORDS];
+  memset(margin_w, 0, sizeof(margin_w));
+  int ab_off = KN_NEURAL_HIDDEN * (KN_NEURAL_FEATURES + 1) + KN_NEURAL_ACTIONS * KN_NEURAL_HIDDEN;
+  margin_w[ab_off + 18] = KN_NEURAL_SCORE_MARGIN - 1;
+  assert(kn_rb_load_neural_weights(&eng_a, margin_w, KN_NEURAL_WEIGHT_WORDS));
+  kn_neural_predictor_observe(&eng_a.neural_predictor, 2, 20, b_on);
+  kn_neural_predictor_observe(&eng_a.neural_predictor, 2, 21, b_on);
+  assert(kn_neural_predictor_eval(&eng_a.neural_predictor, 2, 22, b_on).buttons == b_on.buttons);
+  margin_w[ab_off + 18] = KN_NEURAL_SCORE_MARGIN;
+  assert(kn_rb_load_neural_weights(&eng_a, margin_w, KN_NEURAL_WEIGHT_WORDS));
+  assert(kn_neural_predictor_eval(&eng_a.neural_predictor, 2, 22, b_on).buttons == 0u);
+
+  /* Out-of-order observe does not regress history or counters. */
+  kn_neural_predictor_observe(&eng_a.neural_predictor, 2, 18, neg_max);
+  assert(eng_a.neural_predictor.last_frame[2] == 21);
+
+  /* Resetting slot 1 clears slot 1 history/rail while preserving weights and slot 0 state. */
+  kn_neural_predictor_observe(&eng_a.neural_predictor, 0, 5, r1);
+  kn_neural_predictor_reset_slot(&eng_a.neural_predictor, 1);
+  assert(eng_a.neural_predictor.last_frame[1] == -1);
+  assert(eng_a.neural_predictor.stick_rail[1] == 0);
+  assert(eng_a.neural_predictor.last_frame[0] == 5);
+  assert(kn_neural_predictor_has_weights(&eng_a.neural_predictor));
+
   kn_rb_destroy(&eng_a);
   kn_rb_destroy(&eng_b);
   kn_null_video_destroy_vtbl(&nv_a);

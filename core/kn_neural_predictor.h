@@ -29,10 +29,19 @@ typedef struct {
   int32_t prev_frame[KN_MAX_PLAYERS];
   kn_input_t last_input[KN_MAX_PLAYERS];
   int32_t last_frame[KN_MAX_PLAYERS];
+  int32_t btn_hold[KN_MAX_PLAYERS];
+  int32_t stick_hold[KN_MAX_PLAYERS];
+  int32_t cstick_hold[KN_MAX_PLAYERS];
+  int32_t stick_rail[KN_MAX_PLAYERS];
+  int32_t btn_mean_q4[KN_MAX_PLAYERS];
+  int32_t btn_mean_n[KN_MAX_PLAYERS];
 } kn_neural_predictor_t;
 
 /** Initialize predictor with neural prediction ON by default (`C-PREDICTOR-DEFAULT-ON`). */
 void kn_neural_predictor_init(kn_neural_predictor_t *pred);
+
+/** Clear per-slot input history for a single slot (e.g. on seal) while preserving weights and other slots. */
+void kn_neural_predictor_reset_slot(kn_neural_predictor_t *pred, int slot);
 
 /** Clear per-slot input history (e.g. on admission install) while preserving enabled state and weights. */
 void kn_neural_predictor_reset_history(kn_neural_predictor_t *pred);

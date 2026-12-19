@@ -459,10 +459,7 @@ static void recompute_slot_history(kn_rb_engine_t *eng, int slot, int32_t seal_f
   }
   eng->last_real_frame[slot] = best_f;
   eng->last_real_input[slot] = best_in;
-  eng->neural_predictor.prev_frame[slot] = -1;
-  eng->neural_predictor.last_frame[slot] = -1;
-  eng->neural_predictor.prev_input[slot] = KN_NEUTRAL_INPUT;
-  eng->neural_predictor.last_input[slot] = KN_NEUTRAL_INPUT;
+  kn_neural_predictor_reset_slot(&eng->neural_predictor, slot);
   if (prev_f >= 0) kn_neural_predictor_observe(&eng->neural_predictor, slot, prev_f, prev_in);
   if (best_f >= 0) kn_neural_predictor_observe(&eng->neural_predictor, slot, best_f, best_in);
 }
