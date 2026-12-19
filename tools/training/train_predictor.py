@@ -53,12 +53,14 @@ NATIVE_TRAINER_C = r"""
 #include "kn_neural_predictor.h"
 
 static inline int32_t clamp_i32(int32_t v, int32_t lo, int32_t hi) { return v < lo ? lo : v > hi ? hi : v; }
-static inline int32_t stick_mag(int32_t x, int32_t y) { int32_t ax = x < 0 ? -x : x, ay = y < 0 ? -y : y; return ax > ay ? ax : ay; }
+static inline int32_t abs_i32(int32_t v) { return v < 0 ? (int32_t)(0u - (uint32_t)v) : v; }
+static inline int32_t stick_mag(int32_t x, int32_t y) { int32_t ax = abs_i32(x), ay = abs_i32(y); return ax > ay ? ax : ay; }
 static inline int32_t policy_axis(int a, int32_t l, int32_t b) { return a == 1 ? l : a == 2 ? 0 : a == 3 ? (l + b) / 2 : b; }
 static inline int clamp83(int v) { return v < -83 ? -83 : v > 83 ? 83 : v; }
 static inline bool same_in(kn_input_t a, kn_input_t b) {
     return a.buttons == b.buttons && a.lx == b.lx && a.ly == b.ly && a.cx == b.cx && a.cy == b.cy;
 }
+#define RL_ACTION 5
 
 typedef struct { uint64_t s; } rng_t;
 static uint64_t rng_next(rng_t *r) {
@@ -76,7 +78,7 @@ static int sample_cdf(rng_t *r, const double *cdf, int n) {
     for (int i = 0; i < n; ++i) if (u <= cdf[i]) return i + 1;
     return n;
 }
-enum { REGIME_MIXED = 0, REGIME_RAMPS = 1, REGIME_TAPS = 2, REGIME_ADVERSARIAL = 3 };
+enum { REGIME_MIXED = 0, REGIME_RAMPS = 1, REGIME_TAPS = 2, REGIME_HELD = 3, REGIME_ADVERSARIAL = 4 };
 
 static void generate_trace(uint64_t seed, int regime, const profile_t *prof, kn_input_t *frames, int *ages, int *gaps, int n_frames) {
     rng_t r = { seed ^ 0x9e3779b97f4a7c15ULL };
@@ -91,6 +93,17 @@ static void generate_trace(uint64_t seed, int regime, const profile_t *prof, kn_
             if (rng_f(&r) < 0.35) btn ^= masks[rng_int(&r, 0, 7)];
             cx = rng_f(&r) < 0.2 ? rng_int(&r, -80, 80) : 0; cy = rng_f(&r) < 0.2 ? rng_int(&r, -80, 80) : 0;
             frames[f] = (kn_input_t){ (uint16_t)btn, (int8_t)lx, (int8_t)ly, (int8_t)cx, (int8_t)cy };
+            continue;
+        }
+        if (regime == REGIME_HELD) {
+            if (bt <= 0) { btn = rng_f(&r) < 0.4 ? masks[rng_int(&r, 0, 7)] : 0; bt = rng_int(&r, 12, 40); }
+            bt--;
+            if (st <= 0) {
+                int mag = rng_f(&r) < 0.5 ? 80 : (rng_f(&r) < 0.5 ? 45 : 0);
+                lx = rng_int(&r, -1, 1) * mag; ly = rng_int(&r, -1, 1) * mag; st = rng_int(&r, 15, 45);
+            }
+            st--;
+            frames[f] = (kn_input_t){ (uint16_t)btn, (int8_t)lx, (int8_t)ly, 0, 0 };
             continue;
         }
         if (bt <= 0) {
@@ -144,46 +157,86 @@ static kn_input_t stock_dr(kn_input_t l, kn_input_t p) {
 }
 
 typedef struct { double w1[KN_NEURAL_HIDDEN][KN_NEURAL_FEATURES], b1[KN_NEURAL_HIDDEN], w2[KN_NEURAL_ACTIONS][KN_NEURAL_HIDDEN], b2[KN_NEURAL_ACTIONS]; } mlp_t;
-typedef struct { int16_t feat[KN_NEURAL_FEATURES]; uint32_t mask; int cost; } sample_t;
+typedef struct { int16_t feat[KN_NEURAL_FEATURES]; uint8_t target; uint8_t rl_ok; uint8_t cost; } sample_t;
 typedef struct { int32_t age, gap, last[5], prev[5], actual[5]; } real_record_t;
 typedef struct { long rollbacks, steps, predictions, exact; } metrics_t;
 
-static void add_sample(sample_t **samples, size_t *ns, size_t *cap, int age, int gap, kn_input_t l, kn_input_t p, kn_input_t act, int mult) {
+static void add_sample_state(sample_t **samples, size_t *ns, size_t *cap,
+                             const kn_neural_predictor_t *np, int32_t frame, kn_input_t l, kn_input_t act, int mult) {
+    kn_input_t p = np->prev_input[1];
+    int32_t last_f = np->last_frame[1], prev_f = np->prev_frame[1];
+    if (prev_f < 0 || last_f < 4) return;
+    int32_t age = (last_f >= 0 && frame > last_f) ? (frame - last_f) : 1;
+    int32_t gap = (prev_f >= 0 && last_f > prev_f) ? (last_f - prev_f) : 1;
+    int32_t ext_age = clamp_i32(age, 1, 8);
     int32_t la[4] = { l.lx, l.ly, l.cx, l.cy }, pa[4] = { p.lx, p.ly, p.cx, p.cy }, ba[4];
-    for (int i = 0; i < 4; ++i) ba[i] = clamp_i32(la[i] + ((la[i] - pa[i]) / 2), -128, 127);
-    uint32_t mask = same_in(l, act) ? 1U : 0U;
-    for (int a = 1; a < KN_NEURAL_ACTIONS; ++a) {
-        kn_input_t c = { (uint16_t)((a & 16) ? 0u : l.buttons),
-            (int8_t)clamp_i32(policy_axis(a & 3, la[0], ba[0]), -128, 127), (int8_t)clamp_i32(policy_axis(a & 3, la[1], ba[1]), -128, 127),
-            (int8_t)clamp_i32(policy_axis((a >> 2) & 3, la[2], ba[2]), -128, 127), (int8_t)clamp_i32(policy_axis((a >> 2) & 3, la[3], ba[3]), -128, 127) };
-        if ((l.cx != 0 || l.cy != 0) && l.cx == p.cx && l.cy == p.cy && c.cx == 0 && c.cy == 0) c = l;
-        if (same_in(c, act)) mask |= (1U << a);
+    int32_t rail = np->stick_rail[1];
+    int32_t hi = rail >= 64 ? (rail > 127 ? 127 : rail) : 127, lo = rail >= 64 ? -rail : -128;
+    for (int i = 0; i < 4; ++i) {
+        int32_t ext = la[i] + (((la[i] - pa[i]) * ext_age) / gap);
+        ba[i] = clamp_i32(ext, i < 2 ? lo : -128, i < 2 ? hi : 127);
     }
-    if (mask == 0 || mask == 0xFFFFFFFFU) return;
-    if (*ns >= *cap) { *cap = (*cap == 0) ? 4096 : (*cap * 2); *samples = realloc(*samples, (*cap) * sizeof(sample_t)); }
+    bool rl_ok = same_in(l, act);
+    int target = RL_ACTION;
+    if (!rl_ok) {
+        int b_bit = (l.buttons != 0u && act.buttons == 0u) ? 16 : 0;
+        if ((uint16_t)(b_bit ? 0u : l.buttons) != act.buttons) return;
+        static const int m_ord[4] = { 1, 0, 2, 3 };
+        int ma = -1, ca = -1;
+        for (int i = 0; i < 4; ++i) {
+            int m = m_ord[i];
+            if ((int8_t)clamp_i32(policy_axis(m, la[0], ba[0]), -128, 127) == act.lx &&
+                (int8_t)clamp_i32(policy_axis(m, la[1], ba[1]), -128, 127) == act.ly) { ma = m; break; }
+        }
+        for (int i = 0; i < 4; ++i) {
+            int c = m_ord[i];
+            if ((int8_t)clamp_i32(policy_axis(c, la[2], ba[2]), -128, 127) == act.cx &&
+                (int8_t)clamp_i32(policy_axis(c, la[3], ba[3]), -128, 127) == act.cy) { ca = c; break; }
+        }
+        if (ma < 0 || ca < 0) return;
+        bool held_c = (l.cx != 0 || l.cy != 0) && l.cx == p.cx && l.cy == p.cy;
+        if (held_c && ca == 2) return;
+        target = b_bit | (ca << 2) | ma;
+    }
+    if (*ns >= *cap) { *cap = (*cap == 0) ? 8192 : (*cap * 2); *samples = realloc(*samples, (*cap) * sizeof(sample_t)); }
     sample_t *s = &(*samples)[(*ns)++];
+    memset(s->feat, 0, sizeof(s->feat));
     s->feat[0] = (int16_t)(clamp_i32(age, 0, 8) * 8); s->feat[1] = (int16_t)(clamp_i32(gap, 0, 8) * 8);
-    s->feat[2] = l.buttons != 0 ? 64 : 0; s->feat[3] = l.buttons == p.buttons ? 64 : 0;
+    s->feat[2] = l.buttons != 0u ? 64 : 0; s->feat[3] = l.buttons == p.buttons ? 64 : 0;
     for (int i = 0; i < 4; ++i) {
         int32_t fl = clamp_i32(la[i], -64, 64);
         s->feat[4 + i] = (int16_t)fl; s->feat[8 + i] = (int16_t)clamp_i32(la[i] - pa[i], -64, 64);
-        s->feat[12 + i] = (int16_t)clamp_i32(ba[i] - la[i], -64, 64); s->feat[16 + i] = (int16_t)(fl < 0 ? -fl : fl);
+        s->feat[16 + i] = (int16_t)(fl < 0 ? -fl : fl);
     }
+    s->feat[12] = (int16_t)(clamp_i32(np->btn_hold[1], 0, 16) * 4);
+    s->feat[13] = (int16_t)(clamp_i32(np->stick_hold[1], 0, 16) * 4);
+    s->feat[14] = (int16_t)(clamp_i32(np->cstick_hold[1], 0, 16) * 4);
+    int32_t cur_btn_q4 = l.buttons != 0u ? np->btn_hold[1] * 16 : 0;
+    int32_t eff_btn_q4 = np->btn_mean_q4[1] > cur_btn_q4 ? np->btn_mean_q4[1] : cur_btn_q4;
+    s->feat[15] = (int16_t)clamp_i32(eff_btn_q4 / 8, 0, 64);
     s->feat[20] = (int16_t)clamp_i32(stick_mag(la[0], la[1]) - stick_mag(pa[0], pa[1]), -64, 64);
     s->feat[21] = (int16_t)clamp_i32(stick_mag(la[2], la[3]) - stick_mag(pa[2], pa[3]), -64, 64);
-    s->mask = mask;
-    int cost = age < 1 ? 1 : age > 7 ? 7 : age;
-    s->cost = cost * (mult > 0 ? mult : 1);
+    s->target = (uint8_t)target;
+    s->rl_ok = rl_ok ? 1 : 0;
+    int cost = clamp_i32(age, 1, 7) * (mult > 0 ? mult : 1);
+    s->cost = (uint8_t)clamp_i32(cost, 1, 255);
 }
 
 static void eval_trace(kn_neural_predictor_t *np, const kn_input_t *frames, const int *ages,
                        const int *gaps, int n_frames, metrics_t *rl, metrics_t *stk, metrics_t *nn) {
-    for (int f = 16; f < n_frames; ++f) {
-        int age = ages[f], gap = gaps[f], lf = f - age, pf = lf - gap;
-        if (pf < 0) continue;
-        kn_input_t l = frames[lf], p = frames[pf], act = frames[f];
-        kn_neural_predictor_reset_history(np); kn_neural_predictor_observe(np, 1, pf, p); kn_neural_predictor_observe(np, 1, lf, l);
-        kn_input_t p_rl = l, p_stk = stock_dr(l, p), p_nn = kn_neural_predictor_eval(np, 1, f, l);
+    (void)gaps;
+    /* Evaluate causally with a 6-slot snapshot ring so non-monotonic ages always read frames[lf] history. */
+    kn_neural_predictor_t cur = *np;
+    kn_neural_predictor_reset_history(&cur);
+    kn_neural_predictor_t ring[6];
+    for (int f = 0; f < n_frames; ++f) {
+        kn_neural_predictor_observe(&cur, 1, f, frames[f]);
+        ring[f % 6] = cur;
+        if (f < 16) continue;
+        int age = clamp_i32(ages[f], 1, 5), lf = f - age;
+        if (lf < 4) continue;
+        kn_input_t l = frames[lf], p = frames[lf - 1], act = frames[f];
+        kn_input_t p_rl = l, p_stk = stock_dr(l, p), p_nn = kn_neural_predictor_eval(&ring[lf % 6], 1, f, l);
         int cost = age < 1 ? 1 : age > 7 ? 7 : age;
         rl->predictions++; stk->predictions++; nn->predictions++;
         if (same_in(p_rl, act)) rl->exact++; else { rl->rollbacks++; rl->steps += cost; }
@@ -204,8 +257,8 @@ static real_record_t *load_real_bin(const char *path, size_t *count) {
 int main(int argc, char **argv) {
     if (argc < 16) return 2;
     profile_t prof; double acc = 0.0;
-    for (int i = 0; i < 6; ++i) { acc += atof(argv[1 + i]); prof.depth_cdf[i] = acc; } for (int i = 0; i < 6; ++i) prof.depth_cdf[i] /= acc;
-    acc = 0.0; for (int i = 0; i < 4; ++i) { acc += atof(argv[7 + i]); prof.gap_cdf[i] = acc; } for (int i = 0; i < 4; ++i) prof.gap_cdf[i] /= acc;
+    for (int i = 0; i < 6; ++i) { acc += atof(argv[1 + i]); prof.depth_cdf[i] = acc; } if (acc <= 0.0) return 2; for (int i = 0; i < 6; ++i) prof.depth_cdf[i] /= acc;
+    acc = 0.0; for (int i = 0; i < 4; ++i) { acc += atof(argv[7 + i]); prof.gap_cdf[i] = acc; } if (acc <= 0.0) return 2; for (int i = 0; i < 4; ++i) prof.gap_cdf[i] /= acc;
     prof.btn_rate = atof(argv[11]); prof.snap_rate = atof(argv[12]); prof.ramp_rate = atof(argv[13]);
     prof.hold_rate = atof(argv[14]); prof.cstick_rate = atof(argv[15]);
     prof.idle_frac = (argc > 16) ? atof(argv[16]) : 0.18; prof.mean_hold = (argc > 17) ? atof(argv[17]) : 6.5;
@@ -216,19 +269,37 @@ int main(int argc, char **argv) {
     int *ages = calloc((size_t)n_frames, sizeof(int)), *gaps = calloc((size_t)n_frames, sizeof(int));
     size_t cap = 65536, ns = 0, real_added = 0, synth_added = 0, n_rt = 0, n_re = 0;
     sample_t *samples = calloc(cap, sizeof(sample_t)); real_record_t *rtrain = load_real_bin(train_path, &n_rt), *rtest = load_real_bin(test_path, &n_re);
+    kn_neural_predictor_t np_obs; kn_neural_predictor_init(&np_obs);
 
     for (size_t i = 0; i < n_rt; ++i) {
         kn_input_t l = { (uint16_t)rtrain[i].last[0], (int8_t)rtrain[i].last[1], (int8_t)rtrain[i].last[2], (int8_t)rtrain[i].last[3], (int8_t)rtrain[i].last[4] };
         kn_input_t p = { (uint16_t)rtrain[i].prev[0], (int8_t)rtrain[i].prev[1], (int8_t)rtrain[i].prev[2], (int8_t)rtrain[i].prev[3], (int8_t)rtrain[i].prev[4] };
         kn_input_t a = { (uint16_t)rtrain[i].actual[0], (int8_t)rtrain[i].actual[1], (int8_t)rtrain[i].actual[2], (int8_t)rtrain[i].actual[3], (int8_t)rtrain[i].actual[4] };
-        size_t before = ns; add_sample(&samples, &ns, &cap, rtrain[i].age, rtrain[i].gap, l, p, a, real_w); if (ns > before) real_added++;
+        int32_t g = rtrain[i].gap < 1 ? 1 : rtrain[i].gap, ag = rtrain[i].age < 1 ? 1 : rtrain[i].age;
+        kn_neural_predictor_reset_history(&np_obs);
+        kn_neural_predictor_observe(&np_obs, 1, 10, p);
+        kn_neural_predictor_observe(&np_obs, 1, 10 + g, l);
+        size_t before = ns; add_sample_state(&samples, &ns, &cap, &np_obs, 10 + g + ag, l, a, real_w); if (ns > before) real_added++;
     }
-    for (int m = 0; m < n_synth; ++m) {
-        int rmod = m % 8, reg = (rmod == 5) ? REGIME_RAMPS : (rmod == 6) ? REGIME_TAPS : REGIME_MIXED;
+    int total_m = n_synth + 12;
+    for (int m = 0; m < total_m; ++m) {
+        int reg;
+        if (m >= n_synth) reg = REGIME_HELD;
+        else { int rmod = m % 12; reg = (rmod < 5) ? REGIME_MIXED : (rmod < 8) ? REGIME_RAMPS : (rmod < 10) ? REGIME_TAPS : (rmod == 10) ? REGIME_HELD : REGIME_ADVERSARIAL; }
         generate_trace(10001ULL + (uint64_t)m * 97ULL, reg, &prof, frames, ages, gaps, n_frames);
+        kn_neural_predictor_reset_history(&np_obs);
+        for (int f = 0; f < 16; ++f) kn_neural_predictor_observe(&np_obs, 1, f, frames[f]);
         for (int f = 16; f < n_frames; ++f) {
-            int age = ages[f], gap = gaps[f], lf = f - age, pf = lf - gap; if (pf < 0) continue;
-            size_t before = ns; add_sample(&samples, &ns, &cap, age, gap, frames[lf], frames[pf], frames[f], 1); if (ns > before) synth_added++;
+            kn_neural_predictor_observe(&np_obs, 1, f, frames[f]);
+            if (f % 2 == 0) {
+                for (int age = 1; age <= 5; ++age) {
+                    if (f + age < n_frames) {
+                        size_t before = ns;
+                        add_sample_state(&samples, &ns, &cap, &np_obs, f + age, np_obs.last_input[1], frames[f + age], 1);
+                        if (ns > before) synth_added++;
+                    }
+                }
+            }
         }
     }
 
@@ -237,12 +308,12 @@ int main(int argc, char **argv) {
     for (int h = 0; h < KN_NEURAL_HIDDEN; ++h) { for (int j = 0; j < KN_NEURAL_FEATURES; ++j) net.w1[h][j] = (rng_f(&ir) - 0.5) * 0.6; net.b1[h] = 0.05; }
     for (int a = 0; a < KN_NEURAL_ACTIONS; ++a) { for (int h = 0; h < KN_NEURAL_HIDDEN; ++h) net.w2[a][h] = (rng_f(&ir) - 0.5) * 0.3; net.b2[a] = 0.0; }
     if (ns == 0) { fprintf(stderr, "FATAL: zero training samples\n"); return 1; }
-    const double s1 = 1024.0, s2 = 32.0, margin = (double)KN_NEURAL_SCORE_MARGIN / (256.0 * s2); int step = 0;
-    for (int ep = 0; ep < 35; ++ep) {
-        double lr = 0.038 * 0.5 * (1.0 + cos(3.141592653589793 * (double)ep / 35.0));
+    const double s1 = 1024.0, s2 = 32.0, margin = (double)KN_NEURAL_SCORE_MARGIN / (256.0 * s2), wrong_alpha = 4.0; int step = 0;
+    for (int ep = 0; ep < 30; ++ep) {
+        double lr = 0.03 * 0.5 * (1.0 + cos(3.141592653589793 * (double)ep / 30.0));
         if (ns > 1) for (size_t i = ns - 1; i > 0; --i) { size_t j = (size_t)(rng_next(&ir) % (i + 1)); sample_t tmp = samples[i]; samples[i] = samples[j]; samples[j] = tmp; }
-        for (size_t st = 0; st < ns; st += 256) {
-            size_t en = st + 256; if (en > ns) en = ns; double inv_b = 1.0 / (double)(en - st); memset(&grad, 0, sizeof(grad));
+        for (size_t st = 0; st < ns; st += 512) {
+            size_t en = st + 512; if (en > ns) en = ns; double inv_b = 1.0 / (double)(en - st); memset(&grad, 0, sizeof(grad));
             for (size_t i = st; i < en; ++i) {
                 const sample_t *s = &samples[i]; double x[KN_NEURAL_FEATURES], hp[KN_NEURAL_HIDDEN], ha[KN_NEURAL_HIDDEN];
                 for (int j = 0; j < KN_NEURAL_FEATURES; ++j) x[j] = (double)s->feat[j] / 64.0;
@@ -250,20 +321,22 @@ int main(int argc, char **argv) {
                     double z = net.b1[h]; for (int j = 0; j < KN_NEURAL_FEATURES; ++j) z += net.w1[h][j] * x[j];
                     hp[h] = z; ha[h] = z < 0.0 ? 0.0 : (z > 2.0 ? 2.0 : z);
                 }
-                double logits[KN_NEURAL_ACTIONS], ml = -1e30, tgt[KN_NEURAL_ACTIONS], ts = 0.0, pr[KN_NEURAL_ACTIONS], ps = 0.0;
+                double logits[KN_NEURAL_ACTIONS], ml = -1e30, pr[KN_NEURAL_ACTIONS], ps = 0.0;
                 for (int a = 0; a < KN_NEURAL_ACTIONS; ++a) {
                     double z = net.b2[a]; for (int h = 0; h < KN_NEURAL_HIDDEN; ++h) z += net.w2[a][h] * ha[h];
-                    if (a == 0) z += margin; logits[a] = z; if (z > ml) ml = z;
-                    double w = (s->mask & (1U << a)) ? 1.0 : 0.0; tgt[a] = w; ts += w;
+                    if (a == RL_ACTION) z += margin;
+                    logits[a] = z;
+                    if (z > ml) ml = z;
                 }
-                for (int a = 0; a < KN_NEURAL_ACTIONS; ++a) { tgt[a] /= ts; pr[a] = exp(logits[a] - ml); ps += pr[a]; }
-                double sw = (double)s->cost * inv_b, dh[KN_NEURAL_HIDDEN] = {0};
+                for (int a = 0; a < KN_NEURAL_ACTIONS; ++a) { pr[a] = exp(logits[a] - ml); ps += pr[a]; }
+                double sw = (double)s->cost * (s->rl_ok ? wrong_alpha : 1.0) * inv_b, dh[KN_NEURAL_HIDDEN] = {0};
                 for (int a = 0; a < KN_NEURAL_ACTIONS; ++a) {
-                    double dl = (pr[a] / ps - tgt[a]) * sw; grad.b2[a] += dl;
+                    double dl = (pr[a] / ps - (a == s->target ? 1.0 : 0.0)) * sw; grad.b2[a] += dl;
                     for (int h = 0; h < KN_NEURAL_HIDDEN; ++h) { grad.w2[a][h] += dl * ha[h]; dh[h] += dl * net.w2[a][h]; }
                 }
                 for (int h = 0; h < KN_NEURAL_HIDDEN; ++h) {
-                    if (hp[h] <= 0.0 || hp[h] >= 2.0) continue; grad.b1[h] += dh[h];
+                    if (hp[h] <= 0.0 || hp[h] >= 2.0) continue;
+                    grad.b1[h] += dh[h];
                     for (int j = 0; j < KN_NEURAL_FEATURES; ++j) grad.w1[h][j] += dh[h] * x[j];
                 }
             }
@@ -352,7 +425,7 @@ def run_native_trainer(
         src.write_text(NATIVE_TRAINER_C, encoding="utf-8")
         cc = os.environ.get("CC", "cc")
         subprocess.run(
-            [cc, "-O3", "-std=c11", "-Wall", "-Wextra", "-I", str(CORE_DIR), str(CORE_DIR / "kn_neural_predictor.c"), str(src), "-lm", "-o", str(exe)],
+            [cc, "-O3", "-std=c11", "-Wall", "-Wextra", "-Werror", "-I", str(CORE_DIR), str(CORE_DIR / "kn_neural_predictor.c"), str(src), "-lm", "-o", str(exe)],
             check=True,
         )
         train_bin = _write_real_bin(tmp_path / "real_train.bin", real_train or [])
@@ -393,10 +466,16 @@ def verify_promotion_gate(result: dict) -> tuple[bool, list[str]]:
     if real_ho.get("predictions", 0) >= MIN_REAL_HELDOUT:
         real_rb_red = 1.0 - (real_ho["neural_rollbacks"] / max(1, real_ho["stock_rollbacks"]))
         real_step_red = 1.0 - (real_ho["neural_steps"] / max(1, real_ho["stock_steps"]))
+        real_rl_steps = real_ho.get("rl_steps", real_ho["stock_steps"])
+        real_rl_rbs = real_ho.get("rl_rollbacks", real_ho["stock_rollbacks"])
         if real_rb_red < 0.03:
             reasons.append(f"Real held-out rollback reduction too small: {real_rb_red:.1%} (< 3.0%)")
         if real_step_red < 0.03:
             reasons.append(f"Real held-out replay-step reduction too small: {real_step_red:.1%} (< 3.0%)")
+        if real_ho["neural_steps"] >= real_rl_steps:
+            reasons.append(f"Real held-out MLP did not beat repeat-last steps: {real_ho['neural_steps']} >= {real_rl_steps}")
+        if real_ho["neural_rollbacks"] >= real_rl_rbs:
+            reasons.append(f"Real held-out MLP did not beat repeat-last rollbacks: {real_ho['neural_rollbacks']} >= {real_rl_rbs}")
     else:
         neural_step_reduction = 1.0 - (ho["neural_steps"] / max(1, ho["stock_steps"]))
         rl_steps, rl_rbs = ho.get("rl_steps", ho["stock_steps"]), ho.get("rl_rollbacks", ho["stock_rollbacks"])
