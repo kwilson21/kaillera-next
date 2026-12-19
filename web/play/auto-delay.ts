@@ -7,18 +7,48 @@ import { finalizeGameplayQualityWithRtt, type GameplayQualitySummary } from '../
 export const DEFAULT_AUTO_DELAY_FRAMES = 1;
 export const RB_ROLLBACK_BUDGET_FRAMES = 4;
 const AUTO_DELAY_FRAME_MS = 16.67;
+const JITTER_MIN_SAMPLES = 8;
+const JITTER_IQR_THRESHOLD_MS = 24;
+
+const defaultMonotonicNowMs = (): number =>
+  typeof performance !== 'undefined' && typeof performance.now === 'function' ? performance.now() : Date.now();
+
+/**
+ * Computes fixed startup delay from a peer's startup RTT samples (strictly D18-safe: chosen once
+ * at attempt start). Clean LAN and steady low-jitter WAN (IQR < 24 ms) keep exact median-only
+ * delay with zero extra input lag; jittery/bimodal links reserve the bounded IQR tail so spikes
+ * stay inside the visible rollback window.
+ */
+export function computeJitterAwareDelayFrames(rttSamplesMs: readonly number[], mode: string): number {
+  const clean = rttSamplesMs.filter((v) => typeof v === 'number' && Number.isFinite(v) && v > 0).sort((a, b) => a - b);
+  if (clean.length === 0) return DEFAULT_AUTO_DELAY_FRAMES;
+  const median = clean[Math.floor((clean.length - 1) * 0.5)]!;
+  const q1 = clean[Math.floor((clean.length - 1) * 0.25)]!;
+  const q3 = clean[Math.floor((clean.length - 1) * 0.75)]!;
+  const p95 = clean[Math.floor((clean.length - 1) * 0.95)]!;
+  const iqr = q3 - q1;
+  const effectiveRtt =
+    clean.length >= JITTER_MIN_SAMPLES && iqr >= JITTER_IQR_THRESHOLD_MS
+      ? median + Math.min(p95 - median, iqr)
+      : median;
+  const arrivalFrames = Math.round(effectiveRtt / (2 * AUTO_DELAY_FRAME_MS));
+  const budget = mode === 'lockstep' ? 0 : RB_ROLLBACK_BUDGET_FRAMES;
+  return Math.max(MIN_DELAY, Math.min(MAX_DELAY, arrivalFrames - budget));
+}
 
 /**
  * Computes optimal fixed delay from live peer RTTs:
  * - Solo (<= 1 connected player): 0 (`SOLO_DELAY`)
  * - Unknown / unmeasured RTT across active remotes: fallback `1` (`DEFAULT_AUTO_DELAY_FRAMES`)
- * - Otherwise: `clamp(round(maxPeerRttMs / (2 * 16.67)) - budget, MIN_DELAY, MAX_DELAY)`
+ * - Otherwise: `clamp(round(maxPeerEffectiveRttMs / (2 * 16.67)) - budget, MIN_DELAY, MAX_DELAY)`
  *   where rollback absorbs `RB_ROLLBACK_BUDGET_FRAMES` (4f) and lockstep uses `0`.
  */
 export function computeAutoDelayFrames(
   view: RoomView | null,
   localSlot: number | null,
   getPeerRttMs?: ((slot: number) => number | null | undefined) | undefined,
+  getPeerRttSamplesMs?: ((slot: number) => readonly number[] | null | undefined) | undefined,
+  modeOverride?: string | undefined,
 ): number {
   if (!view) return SOLO_DELAY;
   let connectedCount = 0;
@@ -30,21 +60,158 @@ export function computeAutoDelayFrames(
   }
   if (connectedCount <= 1 || remoteSlots.length === 0) return SOLO_DELAY;
 
-  let maxRttMs = 0;
+  const mode = modeOverride ?? view.mode;
+  let maxDelay = MIN_DELAY;
   let hasMeasured = false;
-  if (getPeerRttMs) {
-    for (const slot of remoteSlots) {
-      const rtt = getPeerRttMs(slot);
-      if (typeof rtt === 'number' && Number.isFinite(rtt) && rtt > 0) {
-        hasMeasured = true;
-        if (rtt > maxRttMs) maxRttMs = rtt;
-      }
+  for (const slot of remoteSlots) {
+    const samples = getPeerRttSamplesMs?.(slot);
+    if (samples && samples.length >= JITTER_MIN_SAMPLES && samples.some((v) => Number.isFinite(v) && v > 0)) {
+      hasMeasured = true;
+      const d = computeJitterAwareDelayFrames(samples, mode);
+      if (d > maxDelay) maxDelay = d;
+      continue;
+    }
+    const rtt = getPeerRttMs?.(slot);
+    if (typeof rtt === 'number' && Number.isFinite(rtt) && rtt > 0) {
+      hasMeasured = true;
+      const d = computeJitterAwareDelayFrames([rtt], mode);
+      if (d > maxDelay) maxDelay = d;
     }
   }
-  if (!hasMeasured) return DEFAULT_AUTO_DELAY_FRAMES;
-  const arrivalFrames = Math.round(maxRttMs / (2 * AUTO_DELAY_FRAME_MS));
-  const budget = view.mode === 'lockstep' ? 0 : RB_ROLLBACK_BUDGET_FRAMES;
-  return Math.max(MIN_DELAY, Math.min(MAX_DELAY, arrivalFrames - budget));
+  return hasMeasured ? maxDelay : DEFAULT_AUTO_DELAY_FRAMES;
+}
+
+/** Bounded per-slot RTT sample ring for D18-safe jitter-aware startup delay estimation. */
+export class PeerRttHistory {
+  private readonly samplesBySlot = new Map<number, number[]>();
+  private readonly lastRecordedAtMs = new Map<number, number>();
+  private readonly maxSamples: number;
+  private readonly minIntervalMs: number;
+
+  constructor(maxSamples = 16, minIntervalMs = 250) {
+    this.maxSamples = Number.isFinite(maxSamples) ? Math.max(1, Math.trunc(maxSamples)) : 16;
+    this.minIntervalMs = Number.isFinite(minIntervalMs) ? Math.max(0, minIntervalMs) : 250;
+  }
+
+  record(slot: number, rttMs: number | null | undefined, nowMs = defaultMonotonicNowMs()): void {
+    if (typeof rttMs !== 'number' || !Number.isFinite(rttMs) || rttMs <= 0) return;
+    if (!Number.isFinite(nowMs)) return;
+    const last = this.lastRecordedAtMs.get(slot);
+    if (last !== undefined && nowMs >= last && nowMs - last < this.minIntervalMs) return;
+    this.lastRecordedAtMs.set(slot, nowMs);
+    let list = this.samplesBySlot.get(slot);
+    if (!list) {
+      list = [];
+      this.samplesBySlot.set(slot, list);
+    }
+    list.push(rttMs);
+    if (list.length > this.maxSamples) list.shift();
+  }
+
+  getSamples(slot: number): readonly number[] {
+    return this.samplesBySlot.get(slot) ?? [];
+  }
+
+  clearSlot(slot: number): void {
+    this.samplesBySlot.delete(slot);
+    this.lastRecordedAtMs.delete(slot);
+  }
+
+  reset(): void {
+    this.samplesBySlot.clear();
+    this.lastRecordedAtMs.clear();
+  }
+}
+
+export interface PeerRttMeter {
+  readonly getPeerRttMs: (slot: number) => number | null;
+  readonly getAutoDelayFrames: (modeOverride?: string) => number;
+  readonly getMaxConnectedRemoteRttMs: () => number | null;
+  readonly finalizeStatsGameplayQuality: (
+    summary: GameplayQualitySummary | undefined,
+  ) => GameplayQualitySummary | undefined;
+}
+
+/** Tracks connected peer RTT samples with seat-identity invalidation so slot reuse never leaks stale history. */
+export function createPeerRttMeter(
+  source: {
+    readonly isConnected?: () => boolean;
+    readonly getMeasuredRttMs?: (slot: number) => number | null;
+    readonly getRttMs?: (slot: number) => number | null;
+  },
+  getView: () => RoomView | null,
+  getLocalSlot: () => number | null,
+  nowMs: () => number = defaultMonotonicNowMs,
+): PeerRttMeter {
+  const history = new PeerRttHistory();
+  const seatIdentities = new Map<number, string>();
+
+  const reconcileSeats = (view: RoomView | null): void => {
+    if (!view) {
+      if (seatIdentities.size > 0) seatIdentities.clear();
+      history.reset();
+      return;
+    }
+    const seen = new Set<number>();
+    for (const seat of view.seats) {
+      seen.add(seat.slot);
+      if (seat.pid === null || !seat.connected) {
+        seatIdentities.delete(seat.slot);
+        history.clearSlot(seat.slot);
+        continue;
+      }
+      const key = `${seat.pid}:${seat.seatGeneration}`;
+      const prev = seatIdentities.get(seat.slot);
+      if (prev !== undefined && prev !== key) history.clearSlot(seat.slot);
+      seatIdentities.set(seat.slot, key);
+    }
+    for (const slot of seatIdentities.keys()) {
+      if (!seen.has(slot)) {
+        seatIdentities.delete(slot);
+        history.clearSlot(slot);
+      }
+    }
+  };
+
+  const getPeerRttMs = (slot: number): number | null => {
+    const rtt = readConnectedPeerRttMs(source, slot);
+    history.record(slot, rtt, nowMs());
+    return rtt;
+  };
+
+  return {
+    getPeerRttMs,
+    getAutoDelayFrames: (modeOverride) => {
+      const view = getView();
+      const localSlot = getLocalSlot();
+      reconcileSeats(view);
+      const sampled = new Map<number, number | null>();
+      if (view) {
+        for (const seat of view.seats) {
+          if (seat.pid !== null && seat.connected && seat.slot !== localSlot) {
+            sampled.set(seat.slot, getPeerRttMs(seat.slot));
+          }
+        }
+      }
+      return computeAutoDelayFrames(
+        view,
+        localSlot,
+        (slot) => sampled.get(slot),
+        (slot) => history.getSamples(slot),
+        modeOverride,
+      );
+    },
+    getMaxConnectedRemoteRttMs: () => {
+      const view = getView();
+      reconcileSeats(view);
+      return maxConnectedRemotePeerRttMs(view, getLocalSlot(), getPeerRttMs);
+    },
+    finalizeStatsGameplayQuality: (summary) => {
+      const view = getView();
+      reconcileSeats(view);
+      return finalizeStatsGameplayQuality(summary, view, getLocalSlot(), getPeerRttMs);
+    },
+  };
 }
 
 /** Reads the best available peer RTT in ms (measured > transport fallback), or null when disconnected. */
