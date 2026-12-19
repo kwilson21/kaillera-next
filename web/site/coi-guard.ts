@@ -6,6 +6,7 @@
 
 export const COI_RELOAD_STORAGE_KEY = 'kn-coi-reloaded';
 export const COI_SW_URL = '/coi-sw.js';
+export const COI_SW_META_NAME = 'kn-coi-sw';
 export const COI_ACTIVATE_TIMEOUT_MS = 4_000;
 
 export interface CoiWorkerLike {
@@ -50,13 +51,17 @@ function defaultEnv(): CoiGuardEnv {
   } catch {
     storage = null;
   }
+  const metaSwUrl =
+    typeof document !== 'undefined'
+      ? (document.querySelector?.(`meta[name="${COI_SW_META_NAME}"]`)?.getAttribute('content')?.trim() ?? '')
+      : '';
   return {
     crossOriginIsolated: Boolean(globalThis.crossOriginIsolated),
     isSecureContext: Boolean(globalThis.isSecureContext),
-    serviceWorker: globalThis.navigator?.serviceWorker ?? null,
+    serviceWorker: metaSwUrl ? (globalThis.navigator?.serviceWorker ?? null) : null,
     sessionStorage: storage,
     reload: () => globalThis.location?.reload(),
-    swUrl: COI_SW_URL,
+    swUrl: metaSwUrl || COI_SW_URL,
     timeoutMs: COI_ACTIVATE_TIMEOUT_MS,
   };
 }

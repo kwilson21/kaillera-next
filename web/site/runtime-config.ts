@@ -1,7 +1,19 @@
 import { z } from '../../shared/zod-jitless.ts';
 
 export const DEFAULT_RUNTIME_CONFIG_PATH = '/runtime-config.json';
+export const RUNTIME_CONFIG_META_NAME = 'kn-runtime-config';
 export const RUNTIME_CONFIG_TIMEOUT_MS = 2_500;
+
+interface MetaDocLike {
+  readonly querySelector?: (selector: string) => { readonly getAttribute: (name: string) => string | null } | null;
+}
+
+export function readRuntimeConfigMetaPath(
+  doc: MetaDocLike | undefined = typeof document !== 'undefined' ? document : undefined,
+): string | null {
+  const raw = doc?.querySelector?.(`meta[name="${RUNTIME_CONFIG_META_NAME}"]`)?.getAttribute('content')?.trim() ?? '';
+  return raw.length > 0 ? raw : null;
+}
 
 function isLoopbackHost(hostname: string): boolean {
   return hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '[::1]' || hostname === '::1';
@@ -131,13 +143,26 @@ export function createRuntimeFetch(baseFetch: typeof fetch, config: RuntimeConfi
   };
 }
 
+export async function loadOptionalRuntimeConfig(
+  fetchImpl: typeof fetch = globalThis.fetch.bind(globalThis),
+  doc?: MetaDocLike,
+  timeoutMs: number = RUNTIME_CONFIG_TIMEOUT_MS,
+): Promise<RuntimeConfig> {
+  const metaPath = readRuntimeConfigMetaPath(doc);
+  if (!metaPath) return DEFAULT_RUNTIME_CONFIG;
+  return loadRuntimeConfig(fetchImpl, metaPath, timeoutMs);
+}
+
 export function createDeferredRuntimeFetch(
   baseFetch: typeof fetch = globalThis.fetch.bind(globalThis),
   configPromise?: Promise<RuntimeConfig>,
+  configPath?: string,
 ): typeof fetch {
+  const resolvedPath = configPath ?? readRuntimeConfigMetaPath();
+  if (!configPromise && !resolvedPath) return baseFetch;
   let pending: Promise<RuntimeConfig> | null = configPromise ?? null;
   const getConfig = (): Promise<RuntimeConfig> => {
-    if (pending === null) pending = loadRuntimeConfig(baseFetch);
+    if (pending === null) pending = loadRuntimeConfig(baseFetch, resolvedPath ?? DEFAULT_RUNTIME_CONFIG_PATH);
     return pending;
   };
   return async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {

@@ -178,7 +178,12 @@ describe('v2 runtime config portability', () => {
       if (url === '/runtime-config.json') return Response.json(cfg);
       return Response.json({ ok: true });
     };
-    const deferred = createDeferredRuntimeFetch(deferredBase);
+    const noMetaFetch = createDeferredRuntimeFetch(deferredBase);
+    await noMetaFetch('/list');
+    assert.deepEqual(deferredSeen, ['/list']);
+    deferredSeen.length = 0;
+
+    const deferred = createDeferredRuntimeFetch(deferredBase, undefined, '/runtime-config.json');
     await deferred('/static/version.json');
     assert.deepEqual(deferredSeen, ['/static/version.json']);
     await deferred('/list');

@@ -221,6 +221,11 @@ describe('v2 failover CLI contracts', () => {
       const rt = JSON.parse(readFileSync(join(outDir, 'runtime-config.json'), 'utf8'));
       assert.equal(rt.apiOrigin, 'https://api.kaillera-next.thesuperhuman.us');
       assert.equal(rt.sfuProvider, 'livekit');
+      for (const htmlFile of ['index.html', 'play.html', 'play/index.html', 'join.html', 'demo.html']) {
+        const html = readFileSync(join(outDir, htmlFile), 'utf8');
+        assert.match(html, /<meta name="kn-runtime-config" content="\/runtime-config\.json" \/>/);
+        assert.match(html, /<meta name="kn-coi-sw" content="\/coi-sw\.js" \/>/);
+      }
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }

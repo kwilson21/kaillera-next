@@ -1,4 +1,4 @@
-import { createRuntimeFetch, loadRuntimeConfig } from '../site/runtime-config.ts';
+import { createRuntimeFetch, loadOptionalRuntimeConfig } from '../site/runtime-config.ts';
 import { mountSiteChrome } from '../site/site-chrome.ts';
 import { openCreateRoomDialog } from './create-room-dialog.ts';
 import { createBoardRenderer, createHostReturnController } from './landing-board.ts';
@@ -462,7 +462,7 @@ export function mountLandingV2Dom(doc: LandingDocument, opts: LandingOptions = {
 if (typeof document !== 'undefined') {
   const start = async (): Promise<void> => {
     const baseFetch = globalThis.fetch.bind(globalThis);
-    const runtimeConfig = await loadRuntimeConfig(baseFetch);
+    const runtimeConfig = await loadOptionalRuntimeConfig(baseFetch);
     const fetchImpl = createRuntimeFetch(baseFetch, runtimeConfig);
     void mountLandingV2Dom(wrapBrowserDocument(document), {
       fetchImpl,

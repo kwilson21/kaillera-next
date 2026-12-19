@@ -1,5 +1,5 @@
 import { bootIsolatedPage } from '../site/coi-guard.ts';
-import { createRuntimeFetch, loadRuntimeConfig } from '../site/runtime-config.ts';
+import { createRuntimeFetch, loadOptionalRuntimeConfig } from '../site/runtime-config.ts';
 import type { MinimalWebSocket } from '../transport/room-ws-client.ts';
 import { setShown } from './dom-visibility.ts';
 import type { MountedPlayApp, MountPlayV2Options } from './play-app-types.ts';
@@ -11,7 +11,7 @@ export function bootIsolatedPlay(
 ): void {
   const start = (): void => {
     void bootIsolatedPage(async () => {
-      const runtimeConfig = await loadRuntimeConfig();
+      const runtimeConfig = await loadOptionalRuntimeConfig();
       const fetchImpl = createRuntimeFetch(globalThis.fetch.bind(globalThis), runtimeConfig);
       await mount(document, { fetchImpl, runtimeConfig });
     });

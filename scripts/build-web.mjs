@@ -227,12 +227,21 @@ if (ghPagesDirRaw.length > 0) {
     ['static/apple-touch-icon.png', 'apple-touch-icon.png'],
     ['static/favicon.svg', 'favicon.svg'],
   ];
+  const ghPagesMetaTags =
+    '<meta name="kn-runtime-config" content="/runtime-config.json" />\n' +
+    '    <meta name="kn-coi-sw" content="/coi-sw.js" />\n';
   for (const [srcRel, dstRel] of pageRoutes) {
     const srcAbs = resolve(workerAssetsDir, srcRel);
     const dstAbs = resolve(ghPagesDir, dstRel);
     if (existsSync(srcAbs)) {
       mkdirSync(resolve(dstAbs, '..'), { recursive: true });
-      cpSync(srcAbs, dstAbs);
+      if (dstRel.endsWith('.html')) {
+        const html = readFileSync(srcAbs, 'utf8');
+        const injected = html.includes('</head>') ? html.replace('</head>', `    ${ghPagesMetaTags}  </head>`) : html;
+        writeFileSync(dstAbs, injected);
+      } else {
+        cpSync(srcAbs, dstAbs);
+      }
     }
   }
 

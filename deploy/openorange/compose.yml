@@ -55,14 +55,14 @@ services:
       TRUSTED_CLIENT_IP_HEADER: ${TRUSTED_CLIENT_IP_HEADER:-x-kn-client-ip}
       ALLOWED_WS_ORIGINS: ${ALLOWED_WS_ORIGINS:-https://kaillera-next.thesuperhuman.us,https://backup.kaillera-next.thesuperhuman.us}
       ALLOWED_CORS_ORIGINS: ${ALLOWED_CORS_ORIGINS:-https://kaillera-next.thesuperhuman.us,https://backup.kaillera-next.thesuperhuman.us}
-      TOKEN_SIGNING_SECRET: ${TOKEN_SIGNING_SECRET:?TOKEN_SIGNING_SECRET is required for prod}
-      IP_HASH_SALT: ${IP_HASH_SALT:?IP_HASH_SALT is required for prod}
-      ADMIN_KEY: ${ADMIN_KEY:?ADMIN_KEY is required for prod}
+      TOKEN_SIGNING_SECRET: ${TOKEN_SIGNING_SECRET:-}
+      IP_HASH_SALT: ${IP_HASH_SALT:-}
+      ADMIN_KEY: ${ADMIN_KEY:-}
       LIVEKIT_ENDPOINT: ${LIVEKIT_ENDPOINT:-ws://livekit:7880}
-      LIVEKIT_API_KEY: ${LIVEKIT_API_KEY:?LIVEKIT_API_KEY is required for prod}
-      LIVEKIT_API_SECRET: ${LIVEKIT_API_SECRET:?LIVEKIT_API_SECRET is required for prod}
+      LIVEKIT_API_KEY: ${LIVEKIT_API_KEY:-}
+      LIVEKIT_API_SECRET: ${LIVEKIT_API_SECRET:-}
       FALLBACK_TURN_URLS: ${FALLBACK_TURN_URLS:-}
-      FALLBACK_TURN_SECRET: ${FALLBACK_TURN_SECRET:?FALLBACK_TURN_SECRET is required for prod}
+      FALLBACK_TURN_SECRET: ${FALLBACK_TURN_SECRET:-}
       RIVET_ENDPOINT: ${RIVET_ENDPOINT:-}
     healthcheck:
       test: ['CMD', 'curl', '-fsS', 'http://127.0.0.1:8787/health']
@@ -74,25 +74,27 @@ services:
   coturn:
     image: coturn/coturn:4.6.3
     profiles: ['prod']
-    command:
-      - -n
-      - --log-file=stdout
-      - --listening-port=3478
-      - --min-port=49152
-      - --max-port=49251
-      - --realm=${KN_TURN_REALM:-kaillera-next.thesuperhuman.us}
-      - --use-auth-secret
-      - --static-auth-secret=${FALLBACK_TURN_SECRET:?FALLBACK_TURN_SECRET is required for prod}
-      - --external-ip=${KN_PUBLIC_IP:?KN_PUBLIC_IP is required for prod}
-      - --no-multicast-peers
-      - --no-cli
-      - --no-tlsv1
-      - --no-tlsv1_1
-      - --denied-peer-ip=10.0.0.0-10.255.255.255
-      - --denied-peer-ip=172.16.0.0-172.31.255.255
-      - --denied-peer-ip=192.168.0.0-192.168.255.255
-      - --denied-peer-ip=127.0.0.0-127.255.255.255
-      - --denied-peer-ip=169.254.0.0-169.254.255.255
+    environment:
+      FALLBACK_TURN_SECRET: ${FALLBACK_TURN_SECRET:-}
+      KN_PUBLIC_IP: ${KN_PUBLIC_IP:-}
+      KN_TURN_REALM: ${KN_TURN_REALM:-kaillera-next.thesuperhuman.us}
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |
+        test -n "$$FALLBACK_TURN_SECRET" || { echo "ERROR: FALLBACK_TURN_SECRET is required for prod" >&2; exit 1; }
+        test -n "$$KN_PUBLIC_IP" || { echo "ERROR: KN_PUBLIC_IP is required for prod" >&2; exit 1; }
+        exec turnserver -n --log-file=stdout \
+          --listening-port=3478 --min-port=49152 --max-port=49251 \
+          --realm="$$KN_TURN_REALM" \
+          --use-auth-secret --static-auth-secret="$$FALLBACK_TURN_SECRET" \
+          --external-ip="$$KN_PUBLIC_IP" \
+          --no-multicast-peers --no-cli --no-tlsv1 --no-tlsv1_1 \
+          --denied-peer-ip=10.0.0.0-10.255.255.255 \
+          --denied-peer-ip=172.16.0.0-172.31.255.255 \
+          --denied-peer-ip=192.168.0.0-192.168.255.255 \
+          --denied-peer-ip=127.0.0.0-127.255.255.255 \
+          --denied-peer-ip=169.254.0.0-169.254.255.255
     ports:
       - '3478:3478/udp'
       - '3478:3478/tcp'
