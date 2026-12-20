@@ -1,11 +1,13 @@
 /**
- * K4 Negative-Control Mutant for Cross-Engine 5-Min Determinism (`v2-cross-engine-5min.mjs`).
+ * K4 Negative-Control Mutant for Cross-Engine Active-Combat Determinism (`v2-cross-engine-5min.mjs`).
  *
  * Strictly fail-closed per K4:
- *   1. Validates `KN_ROM` and `core/dist/kn_core_webgl2.{mjs,wasm}` up front so a missing ROM
- *      never masquerades as a mutant failure.
- *   2. Invokes `tests/browser/v2-cross-engine-5min.mjs` with `KN_CROSS_ENGINE_MUTANT=rdram-drift`
- *      and asserts the check turns RED (non-zero exit + mismatch diagnostic).
+ *   1. Validates `KN_ROM` and `core/dist/{kn_core_webgl2,kn_core_null_video_real}.{mjs,wasm}` up front
+ *      so a missing ROM or core build never masquerades as a mutant failure.
+ *   2. Invokes `tests/browser/v2-cross-engine-5min.mjs` under BOTH planted-bug mutants:
+ *        - `rdram-drift` (1-byte RDRAM perturbation on WebKit mid-combat)
+ *        - `late-join-skip-tag` (corrupted tag_count on Firefox late-join snapshot install)
+ *      and asserts each turns RED with explicit mismatch / snapshot diagnostics.
  */
 import { spawnSync } from 'node:child_process';
 import { resolve } from 'node:path';
@@ -13,40 +15,66 @@ import { failClosed, loadCoreDist, loadRomBytes, ROOT } from './lib-gate-common.
 
 await loadRomBytes();
 loadCoreDist('webgl2');
+loadCoreDist('null_video');
 
 const target = resolve(ROOT, 'tests/browser/v2-cross-engine-5min.mjs');
-const frames = process.env.KN_5MIN_FRAMES ?? '600';
-const res = spawnSync(process.execPath, [target], {
-  cwd: ROOT,
-  env: {
-    ...process.env,
-    KN_5MIN_FRAMES: frames,
-    KN_CROSS_ENGINE_MUTANT: 'rdram-drift',
+const frames = process.env.KN_5MIN_FRAMES ?? '3000';
+
+const MUTANTS = [
+  {
+    name: 'rdram-drift',
+    expectedPattern:
+      /Cross-engine determinism failed: [1-9]\d* RDRAM checkpoint mismatches \(first at frame \d+; [^\r\n]+\)/,
   },
-  encoding: 'utf8',
-});
+  {
+    name: 'late-join-skip-tag',
+    expectedPattern: /kn_host_rb_install_snapshot failed: -2/,
+  },
+];
 
-if (res.status === 0) {
-  failClosed('v2-cross-engine-5min.mutant PASSED under KN_CROSS_ENGINE_MUTANT=rdram-drift instead of failing red!');
-}
+const results = [];
+for (const mutant of MUTANTS) {
+  const res = spawnSync(process.execPath, [target], {
+    cwd: ROOT,
+    env: {
+      ...process.env,
+      KN_5MIN_FRAMES: frames,
+      KN_CROSS_ENGINE_MUTANT: mutant.name,
+    },
+    encoding: 'utf8',
+  });
 
-const combinedOutput = `${res.stdout ?? ''}\n${res.stderr ?? ''}`;
-if (/Failed to launch required browser|Missing required|ENOENT|ERR_MODULE_NOT_FOUND/i.test(combinedOutput)) {
-  failClosed(`Mutant failed due to environment/launch error instead of determinism mismatch:\n${combinedOutput}`);
-}
-if (
-  !/Cross-engine determinism failed: [1-9]\d* RDRAM checkpoint mismatches \(first at frame \d+\)/.test(combinedOutput)
-) {
-  failClosed(`Mutant exited non-zero (${res.status}) without determinism mismatch diagnostic:\n${combinedOutput}`);
+  if (res.status === 0) {
+    failClosed(
+      `v2-cross-engine-5min.mutant PASSED under KN_CROSS_ENGINE_MUTANT=${mutant.name} instead of failing red!`,
+    );
+  }
+
+  const combinedOutput = `${res.stdout ?? ''}\n${res.stderr ?? ''}`;
+  if (/Failed to launch required browser|Missing required|ENOENT|ERR_MODULE_NOT_FOUND/i.test(combinedOutput)) {
+    failClosed(
+      `Mutant ${mutant.name} failed due to environment/launch error instead of expected diagnostic:\n${combinedOutput}`,
+    );
+  }
+  if (!mutant.expectedPattern.test(combinedOutput)) {
+    failClosed(
+      `Mutant ${mutant.name} exited non-zero (${res.status}) without expected diagnostic (${mutant.expectedPattern}):\n${combinedOutput}`,
+    );
+  }
+  const match = mutant.expectedPattern.exec(combinedOutput);
+  results.push({
+    name: mutant.name,
+    exitStatus: res.status,
+    diagnostic: match ? match[0] : '',
+  });
 }
 
 console.log(
   JSON.stringify(
     {
       ok: true,
-      negativeControl: 'KN_CROSS_ENGINE_MUTANT=rdram-drift',
-      mutantExitStatus: res.status,
       framesTested: Number(frames),
+      mutants: results,
     },
     null,
     2,

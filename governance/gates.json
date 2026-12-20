@@ -122,13 +122,22 @@
       "phase": "1A",
       "title": "Null-video kn_host.c vs WebGL2 rendered run bit-identical confirmed hashes",
       "kind": "automated_mac_runner",
-      "status": "pending",
+      "status": "pass",
       "thresholds": {
         "minCorpusFrames": 3600,
         "maxHashMismatches": 0
       },
-      "outcome": null,
-      "evidence": [],
+      "measuredAt": "2026-12-20T11:57:53Z",
+      "ownerApprovedBy": "@kwilson21",
+      "outcome": "0/3600 RDRAM and 0/3600 CPU mismatches (null-video vs WebGL2) on both SSB64 US and Smash Remix 2.0.1 at coreBuildId d131814f (commit 88249f29); 0/300 checkpoint RDRAM/CPU/null-video mismatches over 18,000 frames (5 min @ 60 Hz) of active VS combat across Chromium 159.0.8154.109 (V8), WebKit 27.2 (JSC), and Firefox 159.0 (SpiderMonkey) on both ROMs with forced rollback depths 1-7, 1,500 ring wraps, and mid-combat KNSS late join; K4 mutants red",
+      "evidence": [
+        "core/build-ci.sh @ 88249f29 (emscripten/emsdk:4.0.10, SoftFloat 3e, -mno-simd128, wasm-opt -O3 --denan + fix-denan.py): coreBuildId=d131814f19c5a61392a5735ed03506f34015026ee8dccc5dff163049c035594b",
+        "G4 SSB64 US (sha256 15592e79...): tests/browser/v2-real-rom-null-video-parity-and-step-bench.mjs 3600/3600 frames, 0 RDRAM mismatches, 0 CPU mismatches (G3 fwd p95=2.48ms, 7f rb p95=15.03ms, G9 hash p95=0.735ms)",
+        "G4 Smash Remix 2.0.1 (sha256 7efec9e0...): tests/browser/v2-real-rom-null-video-parity-and-step-bench.mjs 3600/3600 frames, 0 RDRAM mismatches, 0 CPU mismatches (G3 fwd p95=1.28ms, 7f rb p95=5.68ms, G9 hash p95=0.4ms)",
+        "D14 SSB64 US 5-min active VS combat: tests/browser/v2-cross-engine-5min.mjs 18000f (15973 battle frames, 2 matches, lateJoinInBattle@6000, 1500 ring wraps, depths 1-7 on Chromium 159 / WebKit 27.2 / Firefox 159), 0 RDRAM / 0 CPU / 0 null-video mismatches across 300 checkpoints",
+        "D14 Smash Remix 2.0.1 5-min active VS combat: tests/browser/v2-cross-engine-5min.mjs 18000f (11691 battle frames, 5 matches, lateJoinInBattle@6000, 1500 ring wraps, depths 1-7 on Chromium 159 / WebKit 27.2 / Firefox 159), 0 RDRAM / 0 CPU / 0 null-video mismatches across 300 checkpoints",
+        "K4 negative controls RED: tests/core/null-video-parity.mutant.mjs (diffPage=42) and tests/browser/v2-cross-engine-5min.mutant.mjs (rdram-drift + late-join-skip-tag on both SSB64 US and Smash Remix 2.0.1)"
+      ],
       "negativeControl": "tests/core/null-video-parity.mutant.mjs"
     },
     "G5": {
