@@ -81,7 +81,6 @@ const VSMODE_START = 0;
 const CURSOR_GRAB = 1;
 const FKIND_MARIO = 0;
 const FKIND_DONKEY = 2;
-const FKIND_NULL = 28;
 const MAPS_TARGET_SLOT = 6; // Dream Land
 
 const PORTRAIT_TARGETS = [
@@ -126,14 +125,16 @@ export function readRdramU32(heapU32, rdramPtr, n64Addr) {
   return heapU32[(rdramPtr + off) >>> 2] >>> 0;
 }
 
-export function readRdramS32(heapU32, rdramPtr, n64Addr) {
-  const w = readRdramU32(heapU32, rdramPtr, n64Addr);
-  return w === null ? null : w | 0;
+export function isValidBattleStatePtr(battleStatePtr) {
+  const ptr = battleStatePtr >>> 0;
+  return ptr === (0x80000000 | ADDR.BATTLE_STATE_HEADER) >>> 0 || ptr === (0x80000000 | ADDR.SUDDEN_DEATH_HEADER) >>> 0;
 }
 
-export function readRdramF32(heapU32, rdramPtr, n64Addr) {
-  const w = readRdramU32(heapU32, rdramPtr, n64Addr);
-  return w === null ? 0 : wordToF32(w);
+export function identifyRomKind(romSha256) {
+  if (romSha256 === SSB64_US_SHA256) return 'ssb64-us';
+  if (romSha256 === SMASH_REMIX_201_SHA256) return 'smash-remix-2.0.1';
+  if (romSha256 === SMASH_REMIX_200_SHA256) return 'smash-remix-2.0.0';
+  return 'other';
 }
 
 export function readMatchTelemetry(heapU8, heapU32, rdramPtr) {
@@ -147,10 +148,7 @@ export function readMatchTelemetry(heapU8, heapU32, rdramPtr) {
     readRdramU8(heapU8, rdramPtr, ADDR.STOCKS_BASE + 2 * ADDR.PLAYER_STRIDE),
     readRdramU8(heapU8, rdramPtr, ADDR.STOCKS_BASE + 3 * ADDR.PLAYER_STRIDE),
   ];
-  const validPtr =
-    battleStatePtr === (0x80000000 | ADDR.BATTLE_STATE_HEADER) >>> 0 ||
-    battleStatePtr === (0x80000000 | ADDR.SUDDEN_DEATH_HEADER) >>> 0;
-  const inActiveBattle = sceneCurr === SCENE.VS_BATTLE && battleStatus === 1 && validPtr;
+  const inActiveBattle = sceneCurr === SCENE.VS_BATTLE && battleStatus === 1 && isValidBattleStatePtr(battleStatePtr);
   return { sceneCurr, battleStatus, battleStatePtr, rngSeed, stocks, inActiveBattle };
 }
 
@@ -270,10 +268,6 @@ function createMenuDriver({ readU32, anyFighter, currentFrame }) {
     if (Math.abs(dx) <= AIM_TOLERANCE && Math.abs(dy) <= AIM_TOLERANCE) {
       if (slot.cursorStatus !== CURSOR_GRAB) return idle(1);
       if (!anyFighter && slot.fkind !== target.fkind) return idle(1);
-      if (anyFighter && slot.fkind === FKIND_NULL) {
-        // Fallback only after waiting if a Remix cell differs slightly from vanilla coordinates.
-        return sending(tap(BTN_A));
-      }
       return sending(tap(BTN_A));
     }
     return sending(stickPulse(dx, dy));
@@ -452,127 +446,156 @@ export async function buildActiveCombatTrace({
   delayFrames,
   defaultLateJoinFrame,
   checkpointStep,
+  watchdogMs = 900_000,
 }) {
+  const startMs = performance.now();
   const nullVideoMjsPath = resolve(ROOT, 'core/dist/kn_core_null_video_real.mjs');
   const { default: createNullVideoCore } = await import(pathToFileURL(nullVideoMjsPath).href);
   const mod = await createNullVideoCore({ locateFile: (p) => resolve(ROOT, 'core/dist', p) });
+  const romKind = identifyRomKind(romSha256);
+  const anyFighter = romKind !== 'ssb64-us';
 
-  if (mod._kn_host_bootstrap_init() !== 0) throw new Error('Phase 0 null-video bootstrap_init failed');
-  const romPtr = mod._malloc(romBytes.byteLength);
-  mod.HEAPU8.set(romBytes, romPtr);
-  const loadRc = mod._kn_host_load_rom(romPtr, romBytes.byteLength);
-  mod._free(romPtr);
-  if (loadRc !== 0) throw new Error(`Phase 0 null-video load_rom failed: ${loadRc}`);
-  if (mod._kn_host_step_frame(0) !== 0) throw new Error('Phase 0 null-video initial boot frame failed');
-  if (mod._kn_host_rb_init(1, 0, TRACE_PLAYERS, delayFrames) !== 0) {
-    throw new Error('Phase 0 null-video rb_init failed');
-  }
-
-  const maxTraceFrames = totalFrames + delayFrames + 16;
-  const traceBytes = new Uint8Array(TRACE_PLAYERS * maxTraceFrames * TRACE_BYTES_PER_FRAME);
-  const traceDv = new DataView(traceBytes.buffer);
-  const rdramPtr = mod._kn_get_rdram_ptr();
-  assert.ok(rdramPtr > 0, 'Phase 0 _kn_get_rdram_ptr returned 0');
-
-  const anyFighter = romSha256 !== SSB64_US_SHA256;
-  let simFrame = 0;
-  const driver = createMenuDriver({
-    readU32: (addr) => readRdramU32(mod.HEAPU32, rdramPtr, addr),
-    anyFighter,
-    currentFrame: () => simFrame,
-  });
-
-  // Seed initial delay window [0 .. delayFrames - 1] neutral for all 3 slots.
-  for (let f = 0; f < delayFrames; f += 1) {
-    for (let s = 0; s < TRACE_PLAYERS; s += 1) {
-      writeTraceEntry(traceDv, maxTraceFrames, s, f, ZERO);
-      if (s !== 0) mod._kn_host_rb_feed(s, f, 0, 0, 0, 0, 0);
-    }
-  }
-
-  let lateJoinFrame = defaultLateJoinFrame;
+  let bootInited = false;
+  let rbInited = false;
+  let maxTraceFrames = 0;
+  let traceBytes = null;
+  let lateJoinFrame = -1;
   let firstBattleFrame = -1;
   let battleFrames = 0;
   let matchEntries = 0;
-  let prevInBattle = false;
+  let failure = null;
   const distinctRngSeeds = new Set();
   const sceneHistogram = {};
   const nullVideoCheckpoints = [];
+  const maxLateJoin = Math.floor((totalFrames - 240) / checkpointStep) * checkpointStep;
 
-  while (simFrame < totalFrames) {
-    const tel = readMatchTelemetry(mod.HEAPU8, mod.HEAPU32, rdramPtr);
-    const scKey = String(tel.sceneCurr);
-    sceneHistogram[scKey] = (sceneHistogram[scKey] ?? 0) + 1;
+  try {
+    if (mod._kn_host_bootstrap_init() !== 0) throw new Error('Phase 0 null-video bootstrap_init failed');
+    bootInited = true;
 
-    if (tel.inActiveBattle) {
-      battleFrames += 1;
-      distinctRngSeeds.add(tel.rngSeed);
-      if (firstBattleFrame < 0) {
-        firstBattleFrame = simFrame;
-        if (lateJoinFrame < firstBattleFrame + 180) {
-          lateJoinFrame = Math.min(totalFrames - 240, Math.ceil((firstBattleFrame + 180) / 60) * 60);
-        }
+    const romPtr = mod._malloc(romBytes.byteLength);
+    if (romPtr === 0) throw new Error('Phase 0 malloc failed for ROM');
+    let loadRc = -1;
+    try {
+      mod.HEAPU8.set(romBytes, romPtr);
+      loadRc = mod._kn_host_load_rom(romPtr, romBytes.byteLength);
+    } finally {
+      mod._free(romPtr);
+    }
+    if (loadRc !== 0) throw new Error(`Phase 0 null-video load_rom failed: ${loadRc}`);
+    if (mod._kn_host_step_frame(0) !== 0) throw new Error('Phase 0 null-video initial boot frame failed');
+    if (mod._kn_host_rb_init(1, 0, TRACE_PLAYERS, delayFrames) !== 0) {
+      throw new Error('Phase 0 null-video rb_init failed');
+    }
+    rbInited = true;
+
+    maxTraceFrames = totalFrames + delayFrames + 16;
+    traceBytes = new Uint8Array(TRACE_PLAYERS * maxTraceFrames * TRACE_BYTES_PER_FRAME);
+    const traceDv = new DataView(traceBytes.buffer);
+    const rdramPtr = mod._kn_get_rdram_ptr();
+    assert.ok(rdramPtr > 0, 'Phase 0 _kn_get_rdram_ptr returned 0');
+
+    let simFrame = 0;
+    const driver = createMenuDriver({
+      readU32: (addr) => readRdramU32(mod.HEAPU32, rdramPtr, addr),
+      anyFighter,
+      currentFrame: () => simFrame,
+    });
+
+    // Seed initial delay window [0 .. delayFrames - 1] neutral for all 3 slots.
+    for (let f = 0; f < delayFrames; f += 1) {
+      for (let s = 0; s < TRACE_PLAYERS; s += 1) {
+        writeTraceEntry(traceDv, maxTraceFrames, s, f, ZERO);
+        if (s !== 0) mod._kn_host_rb_feed(s, f, 0, 0, 0, 0, 0);
       }
-      if (!prevInBattle) matchEntries += 1;
-    }
-    prevInBattle = tel.inActiveBattle;
-
-    const targetFrame = simFrame + delayFrames;
-    let p0;
-    let p1;
-    let p2;
-    if (tel.sceneCurr === SCENE.VS_BATTLE) {
-      p0 = combatInput(0, targetFrame);
-      p1 = combatInput(1, targetFrame);
-      p2 = targetFrame < lateJoinFrame ? ZERO : combatInput(2, targetFrame);
-    } else {
-      p0 = driver.p1(targetFrame);
-      p1 = driver.p2(targetFrame);
-      p2 = ZERO;
     }
 
-    writeTraceEntry(traceDv, maxTraceFrames, 0, targetFrame, p0);
-    writeTraceEntry(traceDv, maxTraceFrames, 1, targetFrame, p1);
-    writeTraceEntry(traceDv, maxTraceFrames, 2, targetFrame, p2);
-    mod._kn_host_rb_feed(1, targetFrame, p1.buttons, p1.lx, p1.ly, p1.cx, p1.cy);
-    mod._kn_host_rb_feed(2, targetFrame, p2.buttons, p2.lx, p2.ly, p2.cx, p2.cy);
+    let prevInBattle = false;
 
-    const rc = mod._kn_host_rb_step(p0.buttons, p0.lx, p0.ly, p0.cx, p0.cy);
-    if (rc < 0) throw new Error(`Phase 0 kn_host_rb_step failed at frame ${simFrame}: ${rc}`);
-    simFrame += 1;
+    while (simFrame < totalFrames) {
+      if (performance.now() - startMs > watchdogMs) {
+        throw new Error(`Phase 0 trace build watchdog timed out after ${watchdogMs}ms at frame ${simFrame}`);
+      }
+      const tel = readMatchTelemetry(mod.HEAPU8, mod.HEAPU32, rdramPtr);
+      const scKey = String(tel.sceneCurr);
+      sceneHistogram[scKey] = (sceneHistogram[scKey] ?? 0) + 1;
 
-    if (simFrame >= 60 && (simFrame % checkpointStep === 0 || simFrame === totalFrames)) {
-      const postTel = readMatchTelemetry(mod.HEAPU8, mod.HEAPU32, rdramPtr);
-      nullVideoCheckpoints.push({
-        frame: simFrame,
-        rdramHash: mod._kn_host_rb_rdram_hash() >>> 0,
-        cpuHash: mod._kn_host_rb_cpu_hash() >>> 0,
-        sceneCurr: postTel.sceneCurr,
-        battleStatus: postTel.battleStatus,
-        battleStatePtr: postTel.battleStatePtr,
-        rngSeed: postTel.rngSeed,
-      });
+      if (tel.inActiveBattle) {
+        battleFrames += 1;
+        distinctRngSeeds.add(tel.rngSeed);
+        if (firstBattleFrame < 0) firstBattleFrame = simFrame;
+        if (!prevInBattle) matchEntries += 1;
+      }
+      prevInBattle = tel.inActiveBattle;
+
+      const targetFrame = simFrame + delayFrames;
+      let p0;
+      let p1;
+      let p2;
+      if (tel.sceneCurr === SCENE.VS_BATTLE) {
+        p0 = combatInput(0, targetFrame);
+        p1 = combatInput(1, targetFrame);
+        p2 = lateJoinFrame >= 0 ? combatInput(2, targetFrame) : ZERO;
+      } else {
+        p0 = driver.p1(targetFrame);
+        p1 = driver.p2(targetFrame);
+        p2 = ZERO;
+      }
+
+      writeTraceEntry(traceDv, maxTraceFrames, 0, targetFrame, p0);
+      writeTraceEntry(traceDv, maxTraceFrames, 1, targetFrame, p1);
+      writeTraceEntry(traceDv, maxTraceFrames, 2, targetFrame, p2);
+      mod._kn_host_rb_feed(1, targetFrame, p1.buttons, p1.lx, p1.ly, p1.cx, p1.cy);
+      mod._kn_host_rb_feed(2, targetFrame, p2.buttons, p2.lx, p2.ly, p2.cx, p2.cy);
+
+      const rc = mod._kn_host_rb_step(p0.buttons, p0.lx, p0.ly, p0.cx, p0.cy);
+      if (rc < 0) throw new Error(`Phase 0 kn_host_rb_step failed at frame ${simFrame}: ${rc}`);
+      simFrame += 1;
+
+      if (simFrame >= 60 && (simFrame % checkpointStep === 0 || simFrame === totalFrames)) {
+        const postTel = readMatchTelemetry(mod.HEAPU8, mod.HEAPU32, rdramPtr);
+        if (
+          lateJoinFrame < 0 &&
+          firstBattleFrame >= 0 &&
+          simFrame % checkpointStep === 0 &&
+          simFrame >= Math.max(defaultLateJoinFrame, firstBattleFrame + 180) &&
+          simFrame <= maxLateJoin &&
+          postTel.inActiveBattle
+        ) {
+          lateJoinFrame = simFrame;
+        }
+        nullVideoCheckpoints.push({
+          frame: simFrame,
+          rdramHash: mod._kn_host_rb_rdram_hash() >>> 0,
+          cpuHash: mod._kn_host_rb_cpu_hash() >>> 0,
+          sceneCurr: postTel.sceneCurr,
+          battleStatus: postTel.battleStatus,
+          battleStatePtr: postTel.battleStatePtr,
+          rngSeed: postTel.rngSeed,
+        });
+      }
     }
+
+    // Fill any trailing frames past totalFrames so catchup/release reads stay deterministic.
+    for (let f = totalFrames + delayFrames; f < maxTraceFrames; f += 1) {
+      for (let s = 0; s < TRACE_PLAYERS; s += 1) {
+        writeTraceEntry(traceDv, maxTraceFrames, s, f, ZERO);
+      }
+    }
+
+    failure = driver.failure();
+  } finally {
+    if (rbInited) mod._kn_host_rb_destroy();
+    if (bootInited) mod._kn_host_deinit();
   }
 
-  // Fill any trailing frames past totalFrames so catchup/release reads stay deterministic.
-  for (let f = totalFrames + delayFrames; f < maxTraceFrames; f += 1) {
-    for (let s = 0; s < TRACE_PLAYERS; s += 1) {
-      writeTraceEntry(traceDv, maxTraceFrames, s, f, ZERO);
-    }
-  }
-
-  mod._kn_host_rb_destroy();
-  mod._kn_host_deinit();
-
-  const failure = driver.failure();
   assert.ok(
     firstBattleFrame >= 0,
-    `Phase 0 failed to reach active VS combat (scene_curr=0x16, battleStatus=1). anyFighter=${anyFighter}, autopilotFailure=${failure}, sceneHistogram=${JSON.stringify(sceneHistogram)}`,
+    `Phase 0 failed to reach active VS combat (scene_curr=0x16, battleStatus=1). romKind=${romKind}, anyFighter=${anyFighter}, autopilotFailure=${failure}, sceneHistogram=${JSON.stringify(sceneHistogram)}`,
   );
   assert.ok(
-    lateJoinFrame > firstBattleFrame && lateJoinFrame <= totalFrames - 240,
-    `Invalid lateJoinFrame=${lateJoinFrame} for firstBattleFrame=${firstBattleFrame}, totalFrames=${totalFrames}`,
+    lateJoinFrame > firstBattleFrame && lateJoinFrame <= maxLateJoin,
+    `Could not lock an active-battle 60-frame lateJoinFrame in (${firstBattleFrame}, ${maxLateJoin}] (got ${lateJoinFrame}, totalFrames=${totalFrames})`,
   );
   const minBattleFrames = totalFrames >= 18_000 ? 9_000 : Math.min(300, Math.floor(totalFrames * 0.2));
   assert.ok(
@@ -584,26 +607,10 @@ export async function buildActiveCombatTrace({
     `Combat simulation appears stalled: only ${distinctRngSeeds.size} distinct RNG seeds observed in battle`,
   );
 
-  // If the chosen lateJoinFrame happens to fall between matches (results screen), snap to next in-battle 60-frame mark.
-  const joinCp = nullVideoCheckpoints.find((c) => c.frame === lateJoinFrame);
-  if (!joinCp || joinCp.sceneCurr !== SCENE.VS_BATTLE || joinCp.battleStatus !== 1) {
-    const candidate = nullVideoCheckpoints.find(
-      (c) =>
-        c.frame >= firstBattleFrame + 120 &&
-        c.frame <= totalFrames - 240 &&
-        c.sceneCurr === SCENE.VS_BATTLE &&
-        c.battleStatus === 1,
-    );
-    assert.ok(
-      candidate,
-      `Could not find an active-battle 60-frame checkpoint for late join (firstBattleFrame=${firstBattleFrame})`,
-    );
-    lateJoinFrame = candidate.frame;
-  }
-
   return {
     traceBytes,
     maxTraceFrames,
+    romKind,
     anyFighter,
     lateJoinFrame,
     firstBattleFrame,

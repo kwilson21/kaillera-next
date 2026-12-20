@@ -33,6 +33,7 @@ import {
 import {
   ADDR,
   buildActiveCombatTrace,
+  isValidBattleStatePtr,
   SCENE,
   TRACE_BYTES_PER_FRAME,
   TRACE_PLAYERS,
@@ -66,6 +67,7 @@ const core = loadCoreDist('webgl2');
 loadCoreDist('null_video');
 
 // Phase 0: Drive ROM into verified active VS combat and capture exact shared `/trace.bin`.
+const phase0StartMs = performance.now();
 const phase0 = await buildActiveCombatTrace({
   romBytes: rom.bytes,
   romSha256,
@@ -73,7 +75,9 @@ const phase0 = await buildActiveCombatTrace({
   delayFrames: DELAY_FRAMES,
   defaultLateJoinFrame: DEFAULT_LATE_JOIN_FRAME,
   checkpointStep: CHECKPOINT_STEP,
+  watchdogMs: WATCHDOG_MS,
 });
+const remainingWatchdogMs = Math.max(30_000, Math.floor(WATCHDOG_MS - (performance.now() - phase0StartMs)));
 const LATE_JOIN_FRAME = phase0.lateJoinFrame;
 const MAX_TRACE_FRAMES = phase0.maxTraceFrames;
 
@@ -117,6 +121,7 @@ function feedSlotFrame(slot, f) {
 
 function sampleTelemetry() {
   const rdramPtr = mod._kn_get_rdram_ptr();
+  if (rdramPtr <= 0) throw new Error('_kn_get_rdram_ptr returned 0');
   return {
     sceneCurr: mod.HEAPU8[rdramPtr + (ADDR_SCENE_CURR ^ 3)],
     battleStatus: mod.HEAPU8[rdramPtr + (ADDR_BATTLE_STATUS ^ 3)],
@@ -139,8 +144,14 @@ self.onmessage = async (ev) => {
       if (!gl) throw new Error('OffscreenCanvas WebGL2 unavailable on slot ' + slot);
       const [coreMod, romBufRaw, traceBufRaw] = await Promise.all([
         createCore({ locateFile: (p) => '/core/' + p }),
-        fetch('/rom.z64').then((r) => r.arrayBuffer()),
-        fetch('/trace.bin').then((r) => r.arrayBuffer()),
+        fetch('/rom.z64').then((r) => {
+          if (!r.ok) throw new Error('ROM fetch failed: HTTP ' + r.status);
+          return r.arrayBuffer();
+        }),
+        fetch('/trace.bin').then((r) => {
+          if (!r.ok) throw new Error('Trace fetch failed: HTTP ' + r.status);
+          return r.arrayBuffer();
+        }),
       ]);
       mod = coreMod;
       traceDv = new DataView(traceBufRaw);
@@ -149,9 +160,14 @@ self.onmessage = async (ev) => {
       const romBuf = new Uint8Array(romBufRaw);
       if (mod._kn_host_bootstrap_init() !== 0) throw new Error('bootstrap_init failed');
       const ptr = mod._malloc(romBuf.byteLength);
-      mod.HEAPU8.set(romBuf, ptr);
-      const loadRc = mod._kn_host_load_rom(ptr, romBuf.byteLength);
-      mod._free(ptr);
+      if (ptr === 0) throw new Error('malloc failed for ROM');
+      let loadRc = -1;
+      try {
+        mod.HEAPU8.set(romBuf, ptr);
+        loadRc = mod._kn_host_load_rom(ptr, romBuf.byteLength);
+      } finally {
+        mod._free(ptr);
+      }
       if (loadRc !== 0) throw new Error('load_rom failed: ' + loadRc);
       if (mod._kn_host_step_frame(0) !== 0) throw new Error('initial boot frame failed');
       if (mod._kn_host_rb_init(1, mySlot, numPlayers, delayFrames) !== 0) throw new Error('rb_init failed');
@@ -467,7 +483,11 @@ try {
       ]);
 
       // Phase 1: Chromium (slot 0) <-> WebKit (slot 1) run 0..LATE_JOIN_FRAME with forced mispredictions.
-      const driftFrame = Math.floor((LATE_JOIN_FRAME + TOTAL_FRAMES) / 2);
+      // Align mutant driftFrame to mod60 === 30 (outside [10..19] rollback window) so ring restore never reverts it.
+      const midFrame = Math.floor((LATE_JOIN_FRAME + TOTAL_FRAMES) / 2);
+      let driftFrame = Math.floor(midFrame / 60) * 60 + 30;
+      if (driftFrame <= LATE_JOIN_FRAME) driftFrame = LATE_JOIN_FRAME + 30;
+      if (driftFrame >= TOTAL_FRAMES - 30) driftFrame = Math.max(LATE_JOIN_FRAME + 30, TOTAL_FRAMES - 30);
       const [p1Chr, p1Wk] = await Promise.all([
         pages.chromium.evaluate((opts) => globalThis.runRange(opts), {
           endFrame: LATE_JOIN_FRAME,
@@ -500,8 +520,10 @@ try {
       const lateJoinInBattle =
         chrAtJoin.sceneCurr === SCENE.VS_BATTLE &&
         chrAtJoin.battleStatus === 1 &&
+        isValidBattleStatePtr(chrAtJoin.battleStatePtr) &&
         ffCatchup.sceneCurr === SCENE.VS_BATTLE &&
-        ffCatchup.battleStatus === 1;
+        ffCatchup.battleStatus === 1 &&
+        isValidBattleStatePtr(ffCatchup.battleStatePtr);
       assert.equal(
         lateJoinInBattle,
         true,
@@ -546,13 +568,16 @@ try {
         const b = p1Wk.checkpoints[i];
         const nv = nvByFrame.get(a.frame);
         assert.equal(a.frame, b.frame, 'Phase 1 checkpoint frame alignment');
-        if (a.sceneCurr === SCENE.VS_BATTLE && a.battleStatus === 1) p1BattleCheckpoints += 1;
-        if (nv && (a.rdramHash !== nv.rdramHash || a.cpuHash !== nv.cpuHash)) nullVideoVsWebgl2Mismatches += 1;
+        assert.ok(nv, `Missing Phase 0 null-video checkpoint for frame ${a.frame}`);
+        if (a.sceneCurr === SCENE.VS_BATTLE && a.battleStatus === 1 && isValidBattleStatePtr(a.battleStatePtr)) {
+          p1BattleCheckpoints += 1;
+        }
+        if (a.rdramHash !== nv.rdramHash || a.cpuHash !== nv.cpuHash) nullVideoVsWebgl2Mismatches += 1;
         if (a.rdramHash !== b.rdramHash) rdramMismatches += 1;
         if (a.cpuHash !== b.cpuHash) cpuMismatches += 1;
         if ((a.rdramHash !== b.rdramHash || a.cpuHash !== b.cpuHash) && firstMismatchFrame < 0) {
           firstMismatchFrame = a.frame;
-          firstMismatchDetail = `phase1 frame=${a.frame} scene=${a.sceneCurr} chr=(r=${a.rdramHash.toString(16)},c=${a.cpuHash.toString(16)}) wk=(r=${b.rdramHash.toString(16)},c=${b.cpuHash.toString(16)}) nv=(r=${nv?.rdramHash.toString(16)},c=${nv?.cpuHash.toString(16)})`;
+          firstMismatchDetail = `phase1 frame=${a.frame} scene=${a.sceneCurr} chr=(r=${a.rdramHash.toString(16)},c=${a.cpuHash.toString(16)}) wk=(r=${b.rdramHash.toString(16)},c=${b.cpuHash.toString(16)}) nv=(r=${nv.rdramHash.toString(16)},c=${nv.cpuHash.toString(16)})`;
         }
       }
 
@@ -563,8 +588,11 @@ try {
         const nv = nvByFrame.get(a.frame);
         assert.equal(a.frame, b.frame, 'Phase 2 Chromium/WebKit checkpoint alignment');
         assert.equal(a.frame, c.frame, 'Phase 2 Chromium/Firefox checkpoint alignment');
-        if (a.sceneCurr === SCENE.VS_BATTLE && a.battleStatus === 1) p2BattleCheckpoints += 1;
-        if (nv && (a.rdramHash !== nv.rdramHash || a.cpuHash !== nv.cpuHash)) nullVideoVsWebgl2Mismatches += 1;
+        assert.ok(nv, `Missing Phase 0 null-video checkpoint for frame ${a.frame}`);
+        if (a.sceneCurr === SCENE.VS_BATTLE && a.battleStatus === 1 && isValidBattleStatePtr(a.battleStatePtr)) {
+          p2BattleCheckpoints += 1;
+        }
+        if (a.rdramHash !== nv.rdramHash || a.cpuHash !== nv.cpuHash) nullVideoVsWebgl2Mismatches += 1;
         if (a.rdramHash !== b.rdramHash || a.rdramHash !== c.rdramHash) rdramMismatches += 1;
         if (a.cpuHash !== b.cpuHash || a.cpuHash !== c.cpuHash) cpuMismatches += 1;
         if (
@@ -575,7 +603,7 @@ try {
           firstMismatchFrame < 0
         ) {
           firstMismatchFrame = a.frame;
-          firstMismatchDetail = `phase2 frame=${a.frame} scene=${a.sceneCurr} chr=(r=${a.rdramHash.toString(16)},c=${a.cpuHash.toString(16)}) wk=(r=${b.rdramHash.toString(16)},c=${b.cpuHash.toString(16)}) ff=(r=${c.rdramHash.toString(16)},c=${c.cpuHash.toString(16)}) nv=(r=${nv?.rdramHash.toString(16)},c=${nv?.cpuHash.toString(16)})`;
+          firstMismatchDetail = `phase2 frame=${a.frame} scene=${a.sceneCurr} chr=(r=${a.rdramHash.toString(16)},c=${a.cpuHash.toString(16)}) wk=(r=${b.rdramHash.toString(16)},c=${b.cpuHash.toString(16)}) ff=(r=${c.rdramHash.toString(16)},c=${c.cpuHash.toString(16)}) nv=(r=${nv.rdramHash.toString(16)},c=${nv.cpuHash.toString(16)})`;
         }
       }
 
@@ -623,6 +651,7 @@ try {
             ok: true,
             rom: rom.source,
             romSha256,
+            romKind: phase0.romKind,
             browsers: browserVersions,
             totalFrames: TOTAL_FRAMES,
             anyFighter: phase0.anyFighter,
@@ -648,7 +677,7 @@ try {
         ),
       );
     })(),
-    WATCHDOG_MS,
+    remainingWatchdogMs,
     'v2-cross-engine-5min',
   );
 } finally {

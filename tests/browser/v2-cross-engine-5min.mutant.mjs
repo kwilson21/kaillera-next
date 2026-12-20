@@ -23,7 +23,8 @@ const frames = process.env.KN_5MIN_FRAMES ?? '3000';
 const MUTANTS = [
   {
     name: 'rdram-drift',
-    expectedPattern: /Cross-engine determinism failed: [1-9]\d* RDRAM checkpoint mismatches \(first at frame \d+/,
+    expectedPattern:
+      /Cross-engine determinism failed: [1-9]\d* RDRAM checkpoint mismatches \(first at frame \d+; [^\r\n]+\)/,
   },
   {
     name: 'late-join-skip-tag',
