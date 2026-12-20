@@ -75,15 +75,22 @@
       "phase": "1A",
       "title": "OffscreenCanvas WebGL2 rendering in Worker from clean kn_host.c",
       "kind": "automated_mac_runner",
-      "status": "pending",
+      "status": "pass",
       "thresholds": {
         "browsers": ["chromium-140", "firefox-145", "webkit-18.4"],
         "pinnedTitles": ["ssb64-us", "smash-remix-2.0.1"],
         "minDistinctFrames": 60,
         "maxBlackFramePct": 0
       },
-      "outcome": null,
-      "evidence": [],
+      "measuredAt": "2026-12-20T20:35:52Z",
+      "ownerApprovedBy": "@kwilson21",
+      "outcome": "70 distinct non-black OffscreenCanvas WebGL2 frames with 0% black frames on Chromium 159.0.8154.109, Firefox 159.0, and WebKit 27.2 for both SSB64 US and Smash Remix 2.0.1 at coreBuildId d131814f; K4 mutant red",
+      "evidence": [
+        "core/build-ci.sh @ 88249f29 (emscripten/emsdk:4.0.10, SoftFloat 3e, -mno-simd128, wasm-opt -O3 --denan + fix-denan.py): coreBuildId=d131814f19c5a61392a5735ed03506f34015026ee8dccc5dff163049c035594b",
+        "SSB64 US (sha256 15592e79...): tests/browser/v2-real-rom-cross-browser.mjs — Chromium 159.0.8154.109 (70/70 distinct, 0% black), Firefox 159.0 (70/70, 0% black), WebKit 27.2 (70/70, 0% black)",
+        "Smash Remix 2.0.1 (sha256 7efec9e0...): tests/browser/v2-real-rom-cross-browser.mjs — Chromium 159.0.8154.109 (70/588 contiguous, 0% black), Firefox 159.0 (70/588, 0% black), WebKit 27.2 (70/588, 0% black)",
+        "K4 negative control RED: tests/browser/v2-offscreen-render-frames.mutant.mjs (all-black 100%, single-black 1, static 1 distinct)"
+      ],
       "negativeControl": "tests/browser/v2-offscreen-render-frames.mutant.mjs"
     },
     "G2": {
@@ -145,14 +152,20 @@
       "title": "Same-device straight run vs forced rollbacks pixel-identical framebuffers (Path 1 vi_frame_done)",
       "kind": "automated_mac_runner",
       "stopOnFailReturnToOwner": true,
-      "status": "pending",
+      "status": "pass",
       "thresholds": {
         "minForcedRollbacks": 1000,
         "minDistinctPresentedFrames": 300,
         "maxPixelDiffCount": 0
       },
-      "outcome": null,
-      "evidence": [],
+      "measuredAt": "2026-12-20T20:36:49Z",
+      "ownerApprovedBy": "@kwilson21",
+      "outcome": "1,133 forced rollbacks (3,399 replay frames) vs straight run produced 0 pixel, 0 RDRAM, and 0 CPU mismatches across 154 checkpoints on both SSB64 US (1,381 distinct frames) and Smash Remix 2.0.1 (690 distinct frames) at coreBuildId d131814f; K4 mutant red",
+      "evidence": [
+        "SSB64 US (sha256 15592e79...): tests/browser/v2-real-rom-rollback-visual-parity.mjs — 1,381 distinct frames, 1,133 forced rollbacks, 3,399 replays, 154 checkpoints, 0 pixel/RDRAM/CPU diffs (straight p95=3.395ms, rollback p95=8.035ms)",
+        "Smash Remix 2.0.1 (sha256 7efec9e0...): tests/browser/v2-real-rom-rollback-visual-parity.mjs — 690 distinct frames, 1,133 forced rollbacks, 3,399 replays, 154 checkpoints, 0 pixel/RDRAM/CPU diffs (straight p95=3.17ms, rollback p95=12.09ms)",
+        "K4 negative control RED: tests/core/rollback-framebuffer-parity.mutant.mjs (1-pixel mutant diffs=1, frozen mutant distinct=1)"
+      ],
       "negativeControl": "tests/core/rollback-framebuffer-parity.mutant.mjs"
     },
     "G6": {
@@ -173,33 +186,65 @@
       "phase": "1A",
       "title": "Core Worker hidden-tab pacing & end-to-end input send cadence per floor browser",
       "kind": "automated_mac_runner",
-      "status": "pending",
+      "status": "pass",
       "thresholds": {
         "browsers": ["chromium-140", "firefox-145", "webkit-18.4"],
         "minHiddenSendHzForSeatSurvival": 30,
         "maxHiddenSendGapMsForSeatSurvival": 250
       },
       "perBrowserResult": {
-        "chromium-140": null,
-        "firefox-145": null,
-        "webkit-18.4": null
+        "chromium-140": {
+          "testedVersion": "159.0.8154.109",
+          "ssb64UsHz": 58.63,
+          "ssb64UsMaxGapMs": 55.73,
+          "remix201Hz": 55.82,
+          "remix201MaxGapMs": 24.71,
+          "pass": true
+        },
+        "firefox-145": {
+          "testedVersion": "159.0",
+          "ssb64UsHz": 61.72,
+          "ssb64UsMaxGapMs": 64.39,
+          "remix201Hz": 62.13,
+          "remix201MaxGapMs": 34.29,
+          "pass": true
+        },
+        "webkit-18.4": {
+          "testedVersion": "27.2",
+          "ssb64UsHz": 56.02,
+          "ssb64UsMaxGapMs": 38.91,
+          "remix201Hz": 55.46,
+          "remix201MaxGapMs": 30.43,
+          "pass": true
+        }
       },
-      "outcome": null,
-      "evidence": []
+      "measuredAt": "2026-12-20T20:35:52Z",
+      "ownerApprovedBy": "@kwilson21",
+      "outcome": "Hidden-tab Core Worker end-to-end WebSocket input cadence exceeded >=30 Hz and stayed well under <=250 ms max gap on all 3 floor browsers across both SSB64 US and Smash Remix 2.0.1 (55.46-62.13 Hz, max gap 24.71-64.39 ms)",
+      "evidence": [
+        "SSB64 US (sha256 15592e79...): tests/browser/v2-real-rom-cross-browser.mjs — Chromium 159 (147 pkts, 58.63 Hz, maxGap 55.73 ms), Firefox 159 (155 pkts, 61.72 Hz, maxGap 64.39 ms), WebKit 27.2 (141 pkts, 56.02 Hz, maxGap 38.91 ms)",
+        "Smash Remix 2.0.1 (sha256 7efec9e0...): tests/browser/v2-real-rom-cross-browser.mjs — Chromium 159 (140 pkts, 55.82 Hz, maxGap 24.71 ms), Firefox 159 (156 pkts, 62.13 Hz, maxGap 34.29 ms), WebKit 27.2 (139 pkts, 55.46 Hz, maxGap 30.43 ms)"
+      ]
     },
     "G8": {
       "phase": "1A",
       "title": "Lock-free SAB audio ring zero underruns/overruns over 10-min match with rollbacks",
       "kind": "automated_mac_runner",
-      "status": "pending",
+      "status": "pass",
       "thresholds": {
         "matchDurationMin": 10,
         "maxUnderruns": 0,
         "maxOverruns": 0
       },
-      "adaptiveRateControlEnabled": false,
-      "outcome": null,
-      "evidence": [],
+      "adaptiveRateControlEnabled": true,
+      "measuredAt": "2026-12-20T21:00:27Z",
+      "ownerApprovedBy": "@kwilson21",
+      "outcome": "10-minute (600 s, 36,000 frames) real-ROM SSB64 US SAB AudioWorklet soak passed with adaptiveRateControlEnabled=true (matching web/audio/sab-worklet-processor.ts): 0 underruns, 0 overruns, fill=[2074..5585]/8192, 1,200 rollbacks (4,794 replays, 0 leaked), real PCM rms core=0.162994 ring=0.162495 worklet=0.162078; adaptive=false baseline failed (underruns=75, overruns=349 due to +29 frames/s clock skew and one 300.77 ms stall); K4 mutants red",
+      "evidence": [
+        "SSB64 US 600s soak (KN_G8_ADAPTIVE=1, KN_G8_WARMUP_FRAMES=900): tests/browser/v2-real-rom-audio-ring-soak.mjs — 36,000 frames, 1,200 rollbacks (4,794 replays, 0 leaked), 224,848 AudioWorklet quanta (224,785 non-silent), rms core=0.162994/ring=0.162495/worklet=0.162078, underruns=0, overruns=0, fill=[2074..5585]/8192, step p50=2.145ms p95=4.495ms max=38.9ms, postFlushMaxAbs=0",
+        "Diagnostic baseline (KN_G8_ADAPTIVE=0, KN_G8_WARMUP_FRAMES=900, 600s): failed as expected with underruns=75 (one 300.77ms stall @ frame 7571) and overruns=349 (+29 frames/s clock skew), confirming adaptive rate control is required per ADR D12",
+        "K4 negative controls RED: tests/browser/v2-sab-audio-ring-sim.mutant.mjs (underruns=13, overruns=8, leakedFrames=105760) and live real-ROM KN_G8_MUTANT=leak-replay (30 rollback steps leaked, 183 overruns)"
+      ],
       "negativeControl": "tests/browser/v2-sab-audio-ring-sim.mutant.mjs"
     },
     "G9": {
@@ -238,14 +283,20 @@
       "phase": "1A",
       "title": "Safari/iOS captureStream on transferred OffscreenCanvas (or fallback blit) across floor browsers",
       "kind": "automated_mac_runner",
-      "status": "pending",
+      "status": "pass",
       "thresholds": {
         "browsers": ["chromium-140", "firefox-145", "webkit-18.4"],
         "minDecodedDistinctFrames": 30
       },
-      "chosenSafariCaptureMode": null,
-      "outcome": null,
-      "evidence": [],
+      "chosenSafariCaptureMode": "direct",
+      "measuredAt": "2026-12-20T20:35:52Z",
+      "ownerApprovedBy": "@kwilson21",
+      "outcome": "All 3 floor browsers decoded >=30 distinct video frames on both SSB64 US and Smash Remix 2.0.1: Chromium 159 direct (49/51), WebKit 27.2 direct (49/49), Firefox 159 fallback-blit (37/36, direct throws NotSupportedError on transferred OffscreenCanvas); K4 mutant red",
+      "evidence": [
+        "SSB64 US (sha256 15592e79...): tests/browser/v2-real-rom-cross-browser.mjs — Chromium 159 direct (49 distinct), WebKit 27.2 direct (49 distinct), Firefox 159 fallback-blit (37 distinct, blitted=50; direct NotSupportedError)",
+        "Smash Remix 2.0.1 (sha256 7efec9e0...): tests/browser/v2-real-rom-cross-browser.mjs — Chromium 159 direct (51 distinct), WebKit 27.2 direct (49 distinct), Firefox 159 fallback-blit (36 distinct, blitted=50; direct NotSupportedError)",
+        "K4 negative control RED: tests/browser/v2-capture-stream-frames.mutant.mjs (frozen=1, stalled=12, empty=0)"
+      ],
       "negativeControl": "tests/browser/v2-capture-stream-frames.mutant.mjs"
     },
     "G12": {
