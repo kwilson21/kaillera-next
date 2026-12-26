@@ -1,8 +1,8 @@
 {
   "job": "r2-orphan-sweep",
   "workflowFile": ".github/workflows/r2-orphan-sweep.yml",
-  "lastConclusion": "success",
+  "lastConclusion": "failure",
   "lastSuccessAt": "2026-12-14T22:15:00Z",
-  "runId": "bootstrap-initial",
-  "note": "Initial K6 health stamp prepared for Phase 1B R2 retention and orphan sweep."
+  "runId": "51937802849",
+  "note": "R2 orphan sweep job failed; inspect workflow logs."
 }
