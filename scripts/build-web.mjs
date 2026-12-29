@@ -6,6 +6,12 @@ import { build } from 'esbuild';
 import { fileURLToPath } from 'node:url';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
+const metafileArgIdx = process.argv.indexOf('--metafile');
+const metafilePath = metafileArgIdx >= 0 ? process.argv[metafileArgIdx + 1] : undefined;
+if (metafileArgIdx >= 0 && (!metafilePath || metafilePath.startsWith('--'))) {
+  throw new Error('Usage: node scripts/build-web.mjs [--metafile <path>]');
+}
+const emitV2Metafile = Boolean(metafilePath);
 
 const LEGACY_IIFE_BUNDLES = [
   ['web/src/index.ts', 'web/static/dist/kn-core.js'],
@@ -25,7 +31,7 @@ const V2_ESM_ENTRIES = {
   'v2-admin': 'web/admin/index.ts',
 };
 
-await Promise.all([
+const buildResults = await Promise.all([
   ...LEGACY_IIFE_BUNDLES.map(([entry, outfile]) =>
     build({
       absWorkingDir: root,
@@ -54,6 +60,7 @@ await Promise.all([
     minify: true,
     legalComments: 'none',
     logLevel: 'info',
+    metafile: emitV2Metafile,
   }),
   build({
     absWorkingDir: root,
@@ -66,6 +73,7 @@ await Promise.all([
     minify: true,
     legalComments: 'none',
     logLevel: 'info',
+    metafile: emitV2Metafile,
   }),
   build({
     absWorkingDir: root,
@@ -78,6 +86,7 @@ await Promise.all([
     minify: true,
     legalComments: 'none',
     logLevel: 'info',
+    metafile: emitV2Metafile,
   }),
   build({
     absWorkingDir: root,
@@ -90,8 +99,21 @@ await Promise.all([
     minify: true,
     legalComments: 'none',
     logLevel: 'info',
+    metafile: emitV2Metafile,
   }),
 ]);
+
+if (emitV2Metafile && metafilePath) {
+  const merged = { inputs: {}, outputs: {} };
+  for (const res of buildResults.slice(LEGACY_IIFE_BUNDLES.length)) {
+    if (!res.metafile) continue;
+    Object.assign(merged.inputs, res.metafile.inputs);
+    Object.assign(merged.outputs, res.metafile.outputs);
+  }
+  const resolvedMeta = resolve(root, metafilePath);
+  mkdirSync(resolve(resolvedMeta, '..'), { recursive: true });
+  writeFileSync(resolvedMeta, `${JSON.stringify(merged, null, 2)}\n`);
+}
 
 // Stage clean Cloudflare Worker static assets into web/dist/ (matching worker/wrangler.jsonc).
 const workerAssetsDir = resolve(root, process.env.KN_WORKER_ASSETS_DIR ?? 'web/dist');

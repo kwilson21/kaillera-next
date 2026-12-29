@@ -1,0 +1,49 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { LocalFakeNetwork } from '../../web/netcode/local-fake-transport.ts';
+import { DualPathTransport } from '../../web/transport/dual-path.ts';
+
+function makeMockAdapter(rttGetter: () => number) {
+  const net = new LocalFakeNetwork(1, { baseLatencyFrames: 1, jitterFrames: 0, lossRate: 0 });
+  const peer = net.createPeer(0);
+  return {
+    ...peer,
+    localSlot: 0,
+    getRttMs: () => rttGetter(),
+    getMeasuredRttMs: () => rttGetter(),
+    sendInputs: (p: Uint8Array, t?: number) => peer.sendInputs(p, t),
+    sendControl: (m: Parameters<typeof peer.sendControl>[0], t?: number) => peer.sendControl(m, t),
+    onInputs: (h: Parameters<typeof peer.onInputs>[0]) => peer.onInputs(h),
+    onControl: (h: Parameters<typeof peer.onControl>[0]) => peer.onControl(h),
+    close: () => peer.close(),
+  };
+}
+
+test('K4 mutant: disabling CUSUM causes a single transient +35ms RTT spike to tear down direct-1v1', () => {
+  const sfuRtt = 40;
+  let directRtt = 25;
+  const healthy = new DualPathTransport({
+    localSlot: 0,
+    sfu: makeMockAdapter(() => sfuRtt),
+    direct: makeMockAdapter(() => directRtt),
+    policy: { activeSlotCount: 2, localSfuOnlyPreferred: false, remoteSfuOnlyPreferred: false },
+  });
+  const mutated = new DualPathTransport({
+    localSlot: 0,
+    sfu: makeMockAdapter(() => sfuRtt),
+    direct: makeMockAdapter(() => directRtt),
+    policy: { activeSlotCount: 2, localSfuOnlyPreferred: false, remoteSfuOnlyPreferred: false },
+    mutantDisableCusum: true,
+  });
+
+  healthy.beginDirectProbe(0);
+  healthy.markDirectConnected(100);
+  mutated.beginDirectProbe(0);
+  mutated.markDirectConnected(100);
+
+  directRtt = 75; // single +35ms spike (> 25ms drift, well below 75ms CUSUM threshold)
+  assert.equal(healthy.evaluateHealth(500, 1), 'direct-1v1');
+  assert.equal(mutated.evaluateHealth(500, 1), 'sfu');
+  healthy.close();
+  mutated.close();
+});

@@ -264,6 +264,19 @@ int main(int argc, char **argv) {
     prof.idle_frac = (argc > 16) ? atof(argv[16]) : 0.18; prof.mean_hold = (argc > 17) ? atof(argv[17]) : 6.5;
     int n_synth = (argc > 18) ? atoi(argv[18]) : 48, real_w = (argc > 19) ? atoi(argv[19]) : 1;
     const char *train_path = (argc > 20) ? argv[20] : "-", *test_path = (argc > 21) ? argv[21] : "-";
+    int epochs = (argc > 22) ? atoi(argv[22]) : 30;
+    double base_lr = (argc > 23) ? atof(argv[23]) : 0.03;
+    double wrong_alpha = (argc > 24) ? atof(argv[24]) : 4.0;
+    double l2_reg = (argc > 25) ? atof(argv[25]) : 1e-4;
+    double s1 = (argc > 26) ? atof(argv[26]) : 1024.0;
+    double s2 = (argc > 27) ? atof(argv[27]) : 32.0;
+    double train_frac = (argc > 28) ? atof(argv[28]) : 1.0;
+    int ste_epochs = (argc > 29) ? atoi(argv[29]) : 0;
+    int rl_bias_shift = (argc > 30) ? atoi(argv[30]) : 0;
+    uint64_t init_seed = (argc > 31) ? strtoull(argv[31], NULL, 0) : 0x51a5464ULL;
+    if (epochs < 1) epochs = 1;
+    if (train_frac <= 0.0 || train_frac > 1.0) train_frac = 1.0;
+    if (ste_epochs < 0) ste_epochs = 0;
 
     const int n_frames = 2400; kn_input_t *frames = calloc((size_t)n_frames, sizeof(kn_input_t));
     int *ages = calloc((size_t)n_frames, sizeof(int)), *gaps = calloc((size_t)n_frames, sizeof(int));
@@ -303,27 +316,46 @@ int main(int argc, char **argv) {
         }
     }
 
-    static mlp_t net, m1, v1, grad; memset(&net, 0, sizeof(net)); memset(&m1, 0, sizeof(m1)); memset(&v1, 0, sizeof(v1));
-    rng_t ir = { 0x51a5464ULL };
+    static mlp_t net, fnet, m1, v1, grad; memset(&net, 0, sizeof(net)); memset(&m1, 0, sizeof(m1)); memset(&v1, 0, sizeof(v1));
+    rng_t ir = { init_seed };
     for (int h = 0; h < KN_NEURAL_HIDDEN; ++h) { for (int j = 0; j < KN_NEURAL_FEATURES; ++j) net.w1[h][j] = (rng_f(&ir) - 0.5) * 0.6; net.b1[h] = 0.05; }
     for (int a = 0; a < KN_NEURAL_ACTIONS; ++a) { for (int h = 0; h < KN_NEURAL_HIDDEN; ++h) net.w2[a][h] = (rng_f(&ir) - 0.5) * 0.3; net.b2[a] = 0.0; }
     if (ns == 0) { fprintf(stderr, "FATAL: zero training samples\n"); return 1; }
-    const double s1 = 1024.0, s2 = 32.0, margin = (double)KN_NEURAL_SCORE_MARGIN / (256.0 * s2), wrong_alpha = 4.0; int step = 0;
-    for (int ep = 0; ep < 30; ++ep) {
-        double lr = 0.03 * 0.5 * (1.0 + cos(3.141592653589793 * (double)ep / 30.0));
-        if (ns > 1) for (size_t i = ns - 1; i > 0; --i) { size_t j = (size_t)(rng_next(&ir) % (i + 1)); sample_t tmp = samples[i]; samples[i] = samples[j]; samples[j] = tmp; }
-        for (size_t st = 0; st < ns; st += 512) {
-            size_t en = st + 512; if (en > ns) en = ns; double inv_b = 1.0 / (double)(en - st); memset(&grad, 0, sizeof(grad));
+    if (train_frac < 1.0 && ns > 1) {
+        for (size_t i = ns - 1; i > 0; --i) { size_t j = (size_t)(rng_next(&ir) % (i + 1)); sample_t tmp = samples[i]; samples[i] = samples[j]; samples[j] = tmp; }
+    }
+    size_t active_ns = (train_frac < 1.0) ? (size_t)(ns * train_frac) : ns;
+    if (active_ns < 512 && ns >= 512) active_ns = 512;
+    if (active_ns == 0) active_ns = ns;
+    const double margin = (double)KN_NEURAL_SCORE_MARGIN / (256.0 * s2); int step = 0;
+    for (int ep = 0; ep < epochs; ++ep) {
+        double lr = base_lr * 0.5 * (1.0 + cos(3.141592653589793 * (double)ep / (double)epochs));
+        int use_ste = (ste_epochs > 0 && ep >= epochs - ste_epochs);
+        if (active_ns > 1) for (size_t i = active_ns - 1; i > 0; --i) { size_t j = (size_t)(rng_next(&ir) % (i + 1)); sample_t tmp = samples[i]; samples[i] = samples[j]; samples[j] = tmp; }
+        for (size_t st = 0; st < active_ns; st += 512) {
+            size_t en = st + 512; if (en > active_ns) en = active_ns; double inv_b = 1.0 / (double)(en - st); memset(&grad, 0, sizeof(grad));
+            const mlp_t *fw = &net;
+            if (use_ste) {
+                for (int h = 0; h < KN_NEURAL_HIDDEN; ++h) {
+                    for (int j = 0; j < KN_NEURAL_FEATURES; ++j) { long q = llround(net.w1[h][j] * s1); fnet.w1[h][j] = (double)(q < -30000 ? -30000 : q > 30000 ? 30000 : q) / s1; }
+                    long qb = llround(net.b1[h] * s1 * 64.0); fnet.b1[h] = (double)(qb < -(1 << 19) ? -(1 << 19) : qb > (1 << 19) ? (1 << 19) : qb) / (s1 * 64.0);
+                }
+                for (int a = 0; a < KN_NEURAL_ACTIONS; ++a) {
+                    for (int h = 0; h < KN_NEURAL_HIDDEN; ++h) { long q = llround(net.w2[a][h] * s2); fnet.w2[a][h] = (double)(q < -30000 ? -30000 : q > 30000 ? 30000 : q) / s2; }
+                    long qb = llround(net.b2[a] * s2 * 256.0); fnet.b2[a] = (double)(qb < -(1 << 19) ? -(1 << 19) : qb > (1 << 19) ? (1 << 19) : qb) / (s2 * 256.0);
+                }
+                fw = &fnet;
+            }
             for (size_t i = st; i < en; ++i) {
                 const sample_t *s = &samples[i]; double x[KN_NEURAL_FEATURES], hp[KN_NEURAL_HIDDEN], ha[KN_NEURAL_HIDDEN];
                 for (int j = 0; j < KN_NEURAL_FEATURES; ++j) x[j] = (double)s->feat[j] / 64.0;
                 for (int h = 0; h < KN_NEURAL_HIDDEN; ++h) {
-                    double z = net.b1[h]; for (int j = 0; j < KN_NEURAL_FEATURES; ++j) z += net.w1[h][j] * x[j];
+                    double z = fw->b1[h]; for (int j = 0; j < KN_NEURAL_FEATURES; ++j) z += fw->w1[h][j] * x[j];
                     hp[h] = z; ha[h] = z < 0.0 ? 0.0 : (z > 2.0 ? 2.0 : z);
                 }
                 double logits[KN_NEURAL_ACTIONS], ml = -1e30, pr[KN_NEURAL_ACTIONS], ps = 0.0;
                 for (int a = 0; a < KN_NEURAL_ACTIONS; ++a) {
-                    double z = net.b2[a]; for (int h = 0; h < KN_NEURAL_HIDDEN; ++h) z += net.w2[a][h] * ha[h];
+                    double z = fw->b2[a]; for (int h = 0; h < KN_NEURAL_HIDDEN; ++h) z += fw->w2[a][h] * ha[h];
                     if (a == RL_ACTION) z += margin;
                     logits[a] = z;
                     if (z > ml) ml = z;
@@ -332,7 +364,7 @@ int main(int argc, char **argv) {
                 double sw = (double)s->cost * (s->rl_ok ? wrong_alpha : 1.0) * inv_b, dh[KN_NEURAL_HIDDEN] = {0};
                 for (int a = 0; a < KN_NEURAL_ACTIONS; ++a) {
                     double dl = (pr[a] / ps - (a == s->target ? 1.0 : 0.0)) * sw; grad.b2[a] += dl;
-                    for (int h = 0; h < KN_NEURAL_HIDDEN; ++h) { grad.w2[a][h] += dl * ha[h]; dh[h] += dl * net.w2[a][h]; }
+                    for (int h = 0; h < KN_NEURAL_HIDDEN; ++h) { grad.w2[a][h] += dl * ha[h]; dh[h] += dl * fw->w2[a][h]; }
                 }
                 for (int h = 0; h < KN_NEURAL_HIDDEN; ++h) {
                     if (hp[h] <= 0.0 || hp[h] >= 2.0) continue;
@@ -343,7 +375,7 @@ int main(int argc, char **argv) {
             step++; double bc1 = 1.0 - pow(0.9, step), bc2 = 1.0 - pow(0.999, step);
             double *pw = &net.w1[0][0], *pg = &grad.w1[0][0], *pm = &m1.w1[0][0], *pv = &v1.w1[0][0];
             for (size_t k = 0; k < sizeof(mlp_t) / sizeof(double); ++k) {
-                double g = pg[k] + 1e-4 * pw[k]; pm[k] = 0.9 * pm[k] + 0.1 * g; pv[k] = 0.999 * pv[k] + 0.001 * g * g;
+                double g = pg[k] + l2_reg * pw[k]; pm[k] = 0.9 * pm[k] + 0.1 * g; pv[k] = 0.999 * pv[k] + 0.001 * g * g;
                 pw[k] -= lr * (pm[k] / bc1) / (sqrt(pv[k] / bc2) + 1e-8);
             }
         }
@@ -352,7 +384,12 @@ int main(int argc, char **argv) {
     for (int h = 0; h < KN_NEURAL_HIDDEN; ++h) for (int j = 0; j < KN_NEURAL_FEATURES; ++j) { long v = llround(net.w1[h][j] * s1); words[idx++] = (int32_t)(v < -30000 ? -30000 : v > 30000 ? 30000 : v); }
     for (int h = 0; h < KN_NEURAL_HIDDEN; ++h) { long v = llround(net.b1[h] * s1 * 64.0); words[idx++] = (int32_t)(v < -(1 << 19) ? -(1 << 19) : v > (1 << 19) ? (1 << 19) : v); }
     for (int a = 0; a < KN_NEURAL_ACTIONS; ++a) for (int h = 0; h < KN_NEURAL_HIDDEN; ++h) { long v = llround(net.w2[a][h] * s2); words[idx++] = (int32_t)(v < -30000 ? -30000 : v > 30000 ? 30000 : v); }
+    int b2_base = idx;
     for (int a = 0; a < KN_NEURAL_ACTIONS; ++a) { long v = llround(net.b2[a] * s2 * 256.0); words[idx++] = (int32_t)(v < -(1 << 19) ? -(1 << 19) : v > (1 << 19) ? (1 << 19) : v); }
+    if (rl_bias_shift != 0) {
+        long shifted = (long)words[b2_base + RL_ACTION] + (long)rl_bias_shift;
+        words[b2_base + RL_ACTION] = (int32_t)(shifted < -(1 << 19) ? -(1 << 19) : shifted > (1 << 19) ? (1 << 19) : shifted);
+    }
 
     kn_neural_predictor_t np; kn_neural_predictor_init(&np);
     if (!kn_neural_predictor_load_weights(&np, words, KN_NEURAL_WEIGHT_WORDS)) return 1;
@@ -411,6 +448,86 @@ def _write_real_bin(path: Path, records: list[RealRecord]) -> str:
     return str(path)
 
 
+def compile_native_trainer(work_dir: Path) -> Path:
+    """Compile the parameterized C11 neural predictor trainer once into `work_dir`."""
+    src, exe = work_dir / "trainer.c", work_dir / "trainer"
+    src.write_text(NATIVE_TRAINER_C, encoding="utf-8")
+    cc = os.environ.get("CC", "cc")
+    subprocess.run(
+        [
+            cc,
+            "-O3",
+            "-std=c11",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-I",
+            str(CORE_DIR),
+            str(CORE_DIR / "kn_neural_predictor.c"),
+            str(src),
+            "-lm",
+            "-o",
+            str(exe),
+        ],
+        check=True,
+    )
+    return exe
+
+
+def run_compiled_trainer(
+    exe: Path,
+    work_dir: Path,
+    profile: ProdProfile,
+    *,
+    real_train: list[RealRecord] | None = None,
+    real_test: list[RealRecord] | None = None,
+    synth_matches: int = MAX_SYNTH_MATCHES,
+    real_weight: int = 1,
+    epochs: int = 30,
+    lr: float = 0.03,
+    wrong_alpha: float = 4.0,
+    l2_reg: float = 1e-4,
+    s1: float = 1024.0,
+    s2: float = 32.0,
+    train_fraction: float = 1.0,
+    ste_epochs: int = 0,
+    rl_bias_shift: int = 0,
+    seed: int = 0x51A5464,
+) -> dict:
+    train_bin = work_dir / "real_train.bin"
+    test_bin = work_dir / "real_test.bin"
+    train_arg = _write_real_bin(train_bin, real_train or []) if not (real_train and train_bin.exists()) else str(train_bin)
+    test_arg = _write_real_bin(test_bin, real_test or []) if not (real_test and test_bin.exists()) else str(test_bin)
+    args = [
+        str(exe),
+        *(str(w) for w in profile.depth_weights),
+        *(str(w) for w in profile.gap_weights),
+        str(profile.button_change_rate),
+        str(profile.stick_snap_center_rate),
+        str(profile.stick_ramp_rate),
+        str(profile.stick_hold_after_move_rate),
+        str(profile.cstick_activity_rate),
+        str(profile.idle_fraction),
+        str(profile.mean_button_hold),
+        str(synth_matches),
+        str(real_weight),
+        train_arg,
+        test_arg,
+        str(epochs),
+        str(lr),
+        str(wrong_alpha),
+        str(l2_reg),
+        str(s1),
+        str(s2),
+        str(train_fraction),
+        str(ste_epochs),
+        str(rl_bias_shift),
+        str(seed),
+    ]
+    res = subprocess.run(args, check=True, capture_output=True, text=True)
+    return json.loads(res.stdout)
+
+
 def run_native_trainer(
     profile: ProdProfile,
     *,
@@ -418,36 +535,39 @@ def run_native_trainer(
     real_test: list[RealRecord] | None = None,
     synth_matches: int = MAX_SYNTH_MATCHES,
     real_weight: int = 1,
+    epochs: int = 30,
+    lr: float = 0.03,
+    wrong_alpha: float = 4.0,
+    l2_reg: float = 1e-4,
+    s1: float = 1024.0,
+    s2: float = 32.0,
+    train_fraction: float = 1.0,
+    ste_epochs: int = 0,
+    rl_bias_shift: int = 0,
+    seed: int = 0x51A5464,
 ) -> dict:
     with tempfile.TemporaryDirectory(prefix="kn_v2_neural_train_") as tmp:
         tmp_path = Path(tmp)
-        src, exe = tmp_path / "trainer.c", tmp_path / "trainer"
-        src.write_text(NATIVE_TRAINER_C, encoding="utf-8")
-        cc = os.environ.get("CC", "cc")
-        subprocess.run(
-            [cc, "-O3", "-std=c11", "-Wall", "-Wextra", "-Werror", "-I", str(CORE_DIR), str(CORE_DIR / "kn_neural_predictor.c"), str(src), "-lm", "-o", str(exe)],
-            check=True,
+        exe = compile_native_trainer(tmp_path)
+        return run_compiled_trainer(
+            exe,
+            tmp_path,
+            profile,
+            real_train=real_train,
+            real_test=real_test,
+            synth_matches=synth_matches,
+            real_weight=real_weight,
+            epochs=epochs,
+            lr=lr,
+            wrong_alpha=wrong_alpha,
+            l2_reg=l2_reg,
+            s1=s1,
+            s2=s2,
+            train_fraction=train_fraction,
+            ste_epochs=ste_epochs,
+            rl_bias_shift=rl_bias_shift,
+            seed=seed,
         )
-        train_bin = _write_real_bin(tmp_path / "real_train.bin", real_train or [])
-        test_bin = _write_real_bin(tmp_path / "real_test.bin", real_test or [])
-        args = [
-            str(exe),
-            *(str(w) for w in profile.depth_weights),
-            *(str(w) for w in profile.gap_weights),
-            str(profile.button_change_rate),
-            str(profile.stick_snap_center_rate),
-            str(profile.stick_ramp_rate),
-            str(profile.stick_hold_after_move_rate),
-            str(profile.cstick_activity_rate),
-            str(profile.idle_fraction),
-            str(profile.mean_button_hold),
-            str(synth_matches),
-            str(real_weight),
-            train_bin,
-            test_bin,
-        ]
-        res = subprocess.run(args, check=True, capture_output=True, text=True)
-        return json.loads(res.stdout)
 
 
 def encode_weights(weights: list[int]) -> tuple[str, str]:
@@ -507,6 +627,7 @@ def main(
     parser.add_argument("--max-matches", type=int, default=40)
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
     parser.add_argument("--verify-only", action="store_true")
+    parser.add_argument("--single-run", action="store_true", help="Bypass the 3-rung Pareto sweep and run a single baseline training pass")
     parser.add_argument("--insecure", action="store_true")
     args = parser.parse_args(argv)
 
@@ -522,8 +643,41 @@ def main(
         if real_train
         else (profile_loader(args.base, args.key, args.logs_dir, args.max_matches, args.insecure) if profile_loader else ProdProfile())
     )
-    active_trainer = trainer_fn or run_native_trainer
-    result = active_trainer(profile, real_train=real_train, real_test=real_test, synth_matches=synth_matches, real_weight=real_weight)
+    pareto_summary: dict[str, object] | None = None
+    if trainer_fn is not None or args.single_run:
+        active_trainer = trainer_fn or run_native_trainer
+        result = active_trainer(profile, real_train=real_train, real_test=real_test, synth_matches=synth_matches, real_weight=real_weight)
+        passed, reasons = verify_promotion_gate(result)
+        if args.verify_only and not heldout_matches:
+            qual_ok, offline_qual, qual_reasons = verify_smoke_replay(result["weights"], profile=profile)
+        else:
+            qual_ok, offline_qual, qual_reasons = qualify_for_publication(result["weights"], heldout_matches=heldout_matches)
+    else:
+        from tools.training.pareto_sweep import sweep_with_compiled_trainer
+
+        winner, pareto_summary = sweep_with_compiled_trainer(
+            profile,
+            compile_fn=compile_native_trainer,
+            run_compiled_fn=run_compiled_trainer,
+            gate_fn=verify_promotion_gate,
+            real_train=real_train,
+            real_test=real_test,
+            heldout_matches=heldout_matches,
+            synth_matches=synth_matches,
+            real_weight=real_weight,
+            verify_only=args.verify_only,
+        )
+        if winner is None:
+            print("[FAIL] Multi-fidelity Pareto sweep found no feasible qualified candidate", file=sys.stderr)
+            for r in pareto_summary.get("qualification_failure_reasons", []):
+                print(f"[FAIL] {r}", file=sys.stderr)
+            return 1
+        result = winner.result
+        passed, reasons = True, []
+        offline_qual = pareto_summary.get("offline_qualification", {})
+        qual_ok = True
+        qual_reasons = []
+
     ho, real_ho, ramps, adv = result["heldout"], result.get("real_heldout") or {}, result["ramps"], result["adversarial"]
     rb_red = 1.0 - ho["full_rollbacks"] / max(1, ho["stock_rollbacks"])
     step_red = 1.0 - ho["full_steps"] / max(1, ho["stock_steps"])
@@ -533,17 +687,23 @@ def main(
 
     print(f"[mix]      mode={mode} real_matches={real_matches} real_train={len(real_train)} real_test={len(real_test)} synth_matches={synth_matches} real_weight={real_weight}", file=sys.stderr)
     print(f"[held-out] predictions={ho['predictions']} rollbacks: {ho['stock_rollbacks']} -> {ho['full_rollbacks']} ({rb_red:+.1%}) | replay_steps: {ho['stock_steps']} -> {ho['full_steps']} ({step_red:+.1%})", file=sys.stderr)
-    passed, reasons = verify_promotion_gate(result)
-    if args.verify_only and not heldout_matches:
-        qual_ok, offline_qual, qual_reasons = verify_smoke_replay(result["weights"], profile=profile)
-    else:
-        qual_ok, offline_qual, qual_reasons = qualify_for_publication(result["weights"], heldout_matches=heldout_matches)
     if not passed or not qual_ok:
         for r in [*reasons, *qual_reasons]:
             print(f"[FAIL] {r}", file=sys.stderr)
         return 1
 
     model_b64, sha256 = encode_weights(result["weights"])
+    verification: dict[str, object] = {
+        "train_samples": result["train_samples"], "real_train_samples": result["real_train_samples"], "synth_train_samples": result["synth_train_samples"],
+        "real_heldout": real_ho, "heldout": ho, "ramps": ramps, "adversarial": adv,
+        "heldout_rollback_reduction": round(rb_red, 4), "heldout_replay_step_reduction": round(step_red, 4),
+        "ramp_replay_step_reduction": round(ramp_red, 4), "adversarial_replay_step_delta": round(adv_delta, 4),
+        "offline_qualification": offline_qual,
+    }
+    if pareto_summary is not None:
+        verification["pareto_sweep"] = {
+            k: v for k, v in pareto_summary.items() if k != "offline_qualification"
+        }
     artifact = {
         "schema_version": 1,
         "weights_count": NEURAL_WORDS,
@@ -552,13 +712,7 @@ def main(
         "generated_at": datetime.now(UTC).isoformat(timespec="seconds"),
         "training_mode": mode,
         "profile": asdict(profile),
-        "verification": {
-            "train_samples": result["train_samples"], "real_train_samples": result["real_train_samples"], "synth_train_samples": result["synth_train_samples"],
-            "real_heldout": real_ho, "heldout": ho, "ramps": ramps, "adversarial": adv,
-            "heldout_rollback_reduction": round(rb_red, 4), "heldout_replay_step_reduction": round(step_red, 4),
-            "ramp_replay_step_reduction": round(ramp_red, 4), "adversarial_replay_step_delta": round(adv_delta, 4),
-            "offline_qualification": offline_qual,
-        },
+        "verification": verification,
     }
     if not args.verify_only:
         args.output.parent.mkdir(parents=True, exist_ok=True)

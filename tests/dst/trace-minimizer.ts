@@ -158,3 +158,105 @@ export function minimizeFailingTrace<T>(
     hitCallCap,
   };
 }
+
+export interface HierarchicalMinimizeResult<T> extends MinimizeTraceResult<T> {
+  readonly coarseLength: number;
+  readonly coarseOracleCalls: number;
+}
+
+/**
+ * Two-stage hierarchical delta debugging:
+ * Stage 1 drops coarse contiguous groups (e.g., frame blocks/fault phases) via sound ddmin.
+ * Stage 2 refines the surviving trace at single-element granularity with equal-chunk skipping & caching.
+ */
+export function minimizeHierarchicalTrace<T>(
+  trace: readonly T[],
+  isFailure: (candidate: readonly T[]) => boolean,
+  keyOf: (item: T) => string,
+  groupKeyOf: (item: T) => string,
+  options: MinimizeTraceOptions = {},
+): HierarchicalMinimizeResult<T> {
+  const maxOracleCalls = options.maxOracleCalls ?? 5000;
+  if (!isFailure(trace)) {
+    throw new Error('minimizeHierarchicalTrace requires an initially failing trace');
+  }
+
+  // Group contiguous items with the same group key into coarse blocks.
+  const blocks: T[][] = [];
+  let prevGroup: string | null = null;
+  for (const item of trace) {
+    const gk = groupKeyOf(item);
+    if (prevGroup !== null && gk === prevGroup && blocks.length > 0) {
+      blocks[blocks.length - 1]!.push(item);
+    } else {
+      blocks.push([item]);
+      prevGroup = gk;
+    }
+  }
+
+  const flatten = (bs: readonly (readonly T[])[]): T[] => {
+    const out: T[] = [];
+    for (const b of bs) {
+      for (const item of b) out.push(item);
+    }
+    return out;
+  };
+
+  let coarseOracleCalls = 0;
+  let coarseBlocks: T[][] = blocks;
+  if (blocks.length >= 2) {
+    const coarseRes = minimizeFailingTrace(
+      blocks,
+      (candBlocks) => {
+        const flat = flatten(candBlocks);
+        return flat.length > 0 && isFailure(flat);
+      },
+      (block) => block.map(keyOf).join(','),
+      options,
+    );
+    coarseBlocks = coarseRes.minimized;
+    coarseOracleCalls = coarseRes.oracleCalls;
+  }
+
+  const coarseTrace = flatten(coarseBlocks);
+  const remainingBudget =
+    maxOracleCalls === Number.POSITIVE_INFINITY
+      ? Number.POSITIVE_INFINITY
+      : Math.max(1, maxOracleCalls - coarseOracleCalls);
+  const fineRes = minimizeFailingTrace(coarseTrace, isFailure, keyOf, {
+    ...options,
+    maxOracleCalls: remainingBudget,
+  });
+
+  return {
+    minimized: fineRes.minimized,
+    originalLength: trace.length,
+    coarseLength: coarseTrace.length,
+    coarseOracleCalls,
+    oracleCalls: coarseOracleCalls + fineRes.oracleCalls,
+    skippedEqualChunks: fineRes.skippedEqualChunks,
+    skippedCachedTraces: fineRes.skippedCachedTraces,
+    hitCallCap: fineRes.hitCallCap,
+  };
+}
+
+export interface CorpusFailureEntry {
+  readonly seed: number;
+  readonly scenario: string;
+  readonly note: string;
+}
+
+/** Formats a minimized DST failure into an entry ready to append to tests/dst/historical-corpus.json. */
+export function formatCorpusEntry(
+  seed: number,
+  scenario: string,
+  reason: string,
+  minimizedLength: number,
+): CorpusFailureEntry {
+  const cleanReason = reason.replace(/\s+/g, ' ').trim().slice(0, 120);
+  return {
+    seed,
+    scenario,
+    note: `Minimized witness (${minimizedLength} steps): ${cleanReason}`,
+  };
+}

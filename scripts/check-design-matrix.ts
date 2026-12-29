@@ -23,7 +23,7 @@ const EvidenceSchema = z.object({
   line: z.number(),
   coverage: z.array(z.string()),
 });
-const MatrixSchema = z.object({
+export const MatrixSchema = z.object({
   requirements: z.array(z.object({ id: z.string(), counterpart: z.string() })),
   parameters: z.array(z.string()),
   evidence: z.record(z.string(), EvidenceSchema),
@@ -31,14 +31,14 @@ const MatrixSchema = z.object({
   changes: z.object({ add: z.array(EntrySchema), remove: z.array(RemovedPairSchema) }),
 });
 
-type Pair = z.infer<typeof PairSchema>;
-type Entry = z.infer<typeof EntrySchema>;
-type Matrix = z.infer<typeof MatrixSchema>;
+export type Pair = z.infer<typeof PairSchema>;
+export type Entry = z.infer<typeof EntrySchema>;
+export type Matrix = z.infer<typeof MatrixSchema>;
 
 const MATRIX_PATH = 'governance/design-matrix.json';
 const GATES_PATH = 'governance/gates.json';
 const ROOT = fileURLToPath(new URL('../', import.meta.url));
-const pairKey = ({ fr, dp }: Pair) => `${fr}/${dp}`;
+export const pairKey = ({ fr, dp }: Pair) => `${fr}/${dp}`;
 
 function requireValid(condition: boolean, message: string): asserts condition {
   if (!condition) throw new Error(message);
@@ -52,7 +52,7 @@ function unique(values: string[], label: string) {
   requireValid(new Set(values).size === values.length, `Duplicate ${label}`);
 }
 
-function finalEntries(matrix: Matrix): Entry[] {
+export function finalEntries(matrix: Matrix): Entry[] {
   const entries = new Map(matrix.baseline.entries.map((entry) => [pairKey(entry), entry]));
   for (const pair of matrix.changes.remove) {
     requireValid(entries.delete(pairKey(pair)), `Cannot remove missing entry ${pairKey(pair)}`);

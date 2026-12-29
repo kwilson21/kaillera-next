@@ -21,6 +21,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       netplay_touched: ${{ steps.guard.outputs.netplay_touched }}
+      run_v2_mac_rom: ${{ steps.impact.outputs.run_v2_mac_rom }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -39,6 +40,14 @@ jobs:
             node scripts/check-path-guards.ts --base origin/main --github-output "$GITHUB_OUTPUT"
           else
             echo "netplay_touched=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Compute V2 impact-graph Mac ROM requirement (fail-closed)
+        id: impact
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            node scripts/select-impacted-suites.ts --base origin/main --github-output "$GITHUB_OUTPUT"
+          else
+            echo "run_v2_mac_rom=true" >> "$GITHUB_OUTPUT"
           fi
 
   # K4 security rule: self-hosted Mac runner runs STRICTLY on branches of this

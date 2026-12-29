@@ -34,8 +34,34 @@ permissions:
 # did). A test that boots a game needs a ROM, which the repository does not
 # ship: it takes it from KN_ROM and is skipped without it.
 jobs:
+  detect-v1:
+    name: detect-v1-impact
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      run_v1_browser: ${{ steps.impact.outputs.run_v1_browser }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - name: Classify V1 browser suite impact (fail-closed)
+        id: impact
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            node scripts/select-impacted-suites.ts --base origin/main --github-output "$GITHUB_OUTPUT"
+          else
+            echo "run_v1_browser=true" >> "$GITHUB_OUTPUT"
+          fi
+
   browser:
     name: browser (${{ matrix.shard }}/8)
+    needs: detect-v1
+    if: needs.detect-v1.outputs.run_v1_browser == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 25
     strategy:
@@ -125,3 +151,22 @@ jobs:
       - name: Server log
         if: failure()
         run: tail -n 400 "$RUNNER_TEMP/server.log"
+
+  browser-gate:
+    name: browser-gate
+    needs: [detect-v1, browser]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Evaluate V1 browser suite requirement
+        run: |
+          if [ "${{ needs.detect-v1.outputs.run_v1_browser }}" != "true" ]; then
+            echo "V1 browser paths untouched; skipping 8-shard V1 Playwright run."
+            exit 0
+          fi
+          if [ "${{ needs.browser.result }}" != "success" ]; then
+            echo "::error::V1 browser matrix result was '${{ needs.browser.result }}' (required: success)."
+            exit 1
+          fi
+          echo "V1 browser matrix passed."

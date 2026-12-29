@@ -17,6 +17,13 @@
     "sql:check": "node scripts/check-portable-sql.ts",
     "instructions:check": "node scripts/check-instructions-sync.ts",
     "jobs:check": "node scripts/check-scheduled-jobs.ts",
+    "impact:select": "node scripts/select-impacted-suites.ts",
+    "impact:backtest": "node scripts/select-impacted-suites.ts --backtest-since 2026-12-01",
+    "metrics:emit": "node scripts/emit-v2-metrics.ts",
+    "promotion:check": "node scripts/check-agentic-promotion.ts --base origin/main",
+    "promotion:full": "node scripts/emit-v2-metrics.ts --write /tmp/v2-metrics-candidate.json && node scripts/check-agentic-promotion.ts --base origin/main --metrics-baseline tests/v2-metrics-baseline.json --metrics-candidate /tmp/v2-metrics-candidate.json",
+    "decoupling:plan": "node scripts/plan-decoupling-mfas.ts",
+    "bench:msprt": "node scripts/v2-sequential-bench.ts",
     "check": "npm run gov:check && npm run design-matrix:check && npm run boundaries:check && npm run sql:check && npm run instructions:check && npm run jobs:check && npm run fmt:check && npm run lint && npm run typecheck && npm run test:ts && npm run protocol:check && npm run build"
   },
   "dependencies": {

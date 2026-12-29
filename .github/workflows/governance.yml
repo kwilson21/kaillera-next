@@ -46,3 +46,8 @@ jobs:
         env:
           PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
         run: node scripts/check-path-guards.ts --base origin/main
+      - name: V2 Agentic Tabu, Orphan & Epsilon-Dominance Gate (PR diff)
+        if: github.event_name == 'pull_request'
+        run: |
+          node scripts/emit-v2-metrics.ts --write /tmp/v2-metrics-candidate.json
+          node scripts/check-agentic-promotion.ts --base origin/main --metrics-baseline tests/v2-metrics-baseline.json --metrics-candidate /tmp/v2-metrics-candidate.json

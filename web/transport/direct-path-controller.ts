@@ -173,6 +173,9 @@ export class DirectPathController {
     this.apply({ type: 'TICK', nowMs });
     this.fallbackIfLeftDirect(wasDirect);
     this.syncEvaluateHealth(nowMs);
+    if (this.machine.phase === 'sfu-connected' && this.dual.canReprobeDirect(nowMs)) {
+      this.startDirectProbe(nowMs);
+    }
   }
 
   async pollRtt(nowMs: number = this.nowMsFn()): Promise<number | null> {

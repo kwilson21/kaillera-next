@@ -9,28 +9,46 @@ export const RB_ROLLBACK_BUDGET_FRAMES = 4;
 const AUTO_DELAY_FRAME_MS = 16.67;
 const JITTER_MIN_SAMPLES = 8;
 const JITTER_IQR_THRESHOLD_MS = 24;
+const CONFORMAL_ALPHA = 0.1;
+const DESKTOP_STEP_BUDGET_MS = 6.0;
 
 const defaultMonotonicNowMs = (): number =>
   typeof performance !== 'undefined' && typeof performance.now === 'function' ? performance.now() : Date.now();
 
 /**
- * Computes fixed startup delay from a peer's startup RTT samples (strictly D18-safe: chosen once
- * at attempt start). Clean LAN and steady low-jitter WAN (IQR < 24 ms) keep exact median-only
- * delay with zero extra input lag; jittery/bimodal links reserve the bounded IQR tail so spikes
- * stay inside the visible rollback window.
+ * Computes fixed startup delay from a peer's startup RTT samples using a smooth, monotone
+ * conformal upper-quantile estimator (strictly D18-safe: chosen once at attempt start).
+ * Clean LAN and steady WAN (IQR ~ 0) add zero lag; jittery links blend continuously into the
+ * bounded conformal tail with zero cliff at 24 ms. Optional `peerNormalStepMs` adds bounded
+ * CPU headroom when a peer exceeds the 6 ms desktop forward-step budget (G3).
  */
-export function computeJitterAwareDelayFrames(rttSamplesMs: readonly number[], mode: string): number {
+export function computeJitterAwareDelayFrames(
+  rttSamplesMs: readonly number[],
+  mode: string,
+  peerNormalStepMs?: number | undefined,
+): number {
   const clean = rttSamplesMs.filter((v) => typeof v === 'number' && Number.isFinite(v) && v > 0).sort((a, b) => a - b);
   if (clean.length === 0) return DEFAULT_AUTO_DELAY_FRAMES;
-  const median = clean[Math.floor((clean.length - 1) * 0.5)]!;
-  const q1 = clean[Math.floor((clean.length - 1) * 0.25)]!;
-  const q3 = clean[Math.floor((clean.length - 1) * 0.75)]!;
-  const p95 = clean[Math.floor((clean.length - 1) * 0.95)]!;
-  const iqr = q3 - q1;
-  const effectiveRtt =
-    clean.length >= JITTER_MIN_SAMPLES && iqr >= JITTER_IQR_THRESHOLD_MS
-      ? median + Math.min(p95 - median, iqr)
-      : median;
+  const n = clean.length;
+  const median = clean[Math.floor((n - 1) * 0.5)]!;
+  let effectiveRtt = median;
+  if (n >= JITTER_MIN_SAMPLES) {
+    const q1 = clean[Math.floor((n - 1) * 0.25)]!;
+    const q3 = clean[Math.floor((n - 1) * 0.75)]!;
+    const iqr = Math.max(0, q3 - q1);
+    const conformalIdx = Math.min(n, Math.ceil((1 - CONFORMAL_ALPHA) * (n + 1))) - 1;
+    const qConf = clean[conformalIdx]!;
+    const boundedTail = Math.max(0, Math.min(qConf - median, iqr));
+    const blend = Math.min(1, iqr / JITTER_IQR_THRESHOLD_MS);
+    effectiveRtt = median + blend * boundedTail;
+  }
+  if (
+    typeof peerNormalStepMs === 'number' &&
+    Number.isFinite(peerNormalStepMs) &&
+    peerNormalStepMs > DESKTOP_STEP_BUDGET_MS
+  ) {
+    effectiveRtt += Math.min(AUTO_DELAY_FRAME_MS * 2, (peerNormalStepMs - DESKTOP_STEP_BUDGET_MS) * 2.0);
+  }
   const arrivalFrames = Math.round(effectiveRtt / (2 * AUTO_DELAY_FRAME_MS));
   const budget = mode === 'lockstep' ? 0 : RB_ROLLBACK_BUDGET_FRAMES;
   return Math.max(MIN_DELAY, Math.min(MAX_DELAY, arrivalFrames - budget));

@@ -35,6 +35,13 @@
 - **Worktree & Pre-Commit Hygiene:** When using a temporary worktree with a symlinked `node_modules`, never run `git add -A` (it stages the `node_modules` symlink); stage explicit paths, keep `node_modules` linked during `git commit` for the `oxlint` hook, then `rm -f node_modules` before `git push`. Always chain local verification commands with `set -euo pipefail`, and restore manual K4 mutant edits in memory rather than `git checkout -- <file>` on uncommitted changes.
 - **Cloudflare Worker Deploys:** Never run `wrangler deploy` without explicit owner (`@kwilson21`) approval, and never deploy without staging the attested Core WASM artifacts and running `KN_REQUIRE_CORE=1 npm run build` (see `.agents/skills/deploy-v2-worker/SKILL.md`).
 
+## V2 Agent Edit & Verification Loop
+
+1. **Scope & Impact:** After editing V2 files, run `npm run impact:select` to execute the exact impacted test subset fastest-first (fails closed to full suite on config/unmapped files).
+2. **Regression & Completeness Gate:** Before opening a PR, run `npm run promotion:full` (Tabu/oscillation guard on churned/reverted files + $\epsilon$-dominance multi-objective metrics against `tests/v2-metrics-baseline.json` + zero-orphan-module coverage check ensuring every new V2 `.ts` file reaches a live test).
+3. **K4 Mutant Proof & Bench Rigor:** Ship a K4 negative-control mutant for new invariants, and use `npm run bench:msprt` (always-valid paired mSPRT) for performance claims rather than fixed-seed majority voting.
+4. **Coupled Refactors:** Run `npm run decoupling:plan` (exact weighted MFAS cut order) before refactoring coupled subsystems, and keep every non-test V2 source file <=500 LOC.
+
 ## Commands
 
 ```bash
@@ -44,6 +51,13 @@ npm run boundaries:check     # D20 import-graph boundaries, zero window.* & zero
 npm run sql:check            # D4 portable SQL subset check
 npm run instructions:check   # K5 AGENTS.md <-> CLAUDE.md <-> governance/gates.json sync check
 npm run jobs:check           # K6 scheduled-job health check
+npm run impact:select        # Fail-closed V2 impact-graph test selector (fastest-first)
+npm run impact:backtest      # Historical recall & V1 false-trigger backtest since 2026-12-01
+npm run metrics:emit         # Emit deterministic V2 metrics snapshot JSON
+npm run promotion:check      # V2 Tabu + zero-orphan coverage guard (fast, no metrics rerun)
+npm run promotion:full       # Tabu + zero-orphan + epsilon-dominance V2 metrics gate
+npm run decoupling:plan      # Exact weighted MFAS cut order for design-matrix SCC
+npm run bench:msprt          # Always-valid paired mSPRT benchmark comparison
 npm run check                # Format, lint (oxlint + anti-slop), typecheck, TS unit tests, build
 just serve                   # Frozen v1 local server (http://localhost:27888)
 just test-unit               # Frozen v1 server Python unit tests

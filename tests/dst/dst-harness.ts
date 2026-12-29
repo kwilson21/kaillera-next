@@ -88,6 +88,11 @@ export class DeterministicFakeCore implements SimulationCore {
 
 export interface DstMatchOptions {
   readonly frames?: number;
+  readonly playerCount?: 2 | 3 | 4 | undefined;
+  readonly delay?: number | undefined;
+  readonly lossRate?: number | undefined;
+  readonly jitterFrames?: number | undefined;
+  readonly baseLatencyFrames?: number | undefined;
   readonly mutantSkipTagSeed?: boolean;
   readonly mutantCorruptSealFrame?: boolean;
   readonly directedProfile?: 'uniform' | 'micro_nudge' | 'burst_jitter';
@@ -100,6 +105,7 @@ export interface DstMatchOutcome {
   readonly scenario: DstScenario;
   readonly finalFrame: number;
   readonly rollbacks: number;
+  readonly maxRollbackDepth?: number | undefined;
 }
 
 function sampleInput(rng: SeededRng, prev: N64Input): N64Input {
@@ -119,12 +125,28 @@ export function runDstMatch(seed: number, scenario: DstScenario, opts: DstMatchO
   const totalFrames = opts.frames ?? 300;
   const rng = new SeededRng(seed);
   const lossRate =
-    opts.directedProfile === 'burst_jitter' ? 0.08 : scenario === 'packet_loss' ? 0.01 + rng.nextFloat() * 0.07 : 0.02;
+    opts.lossRate ??
+    (opts.directedProfile === 'burst_jitter'
+      ? 0.08
+      : scenario === 'packet_loss'
+        ? 0.01 + rng.nextFloat() * 0.07
+        : 0.02);
   const jitterFrames =
-    opts.directedProfile === 'burst_jitter' ? 5 : scenario === 'jitter' ? 1 + rng.nextInt(3) : rng.nextInt(2);
-  const baseLatencyFrames = opts.directedProfile === 'burst_jitter' ? 2 : 1 + rng.nextInt(2);
-  const delay = scenario === 'solo_to_2p' ? 0 : 2;
-  const slots = scenario === 'departed_slot_seal' ? [0, 1, 2] : [0, 1];
+    opts.jitterFrames ??
+    (opts.directedProfile === 'burst_jitter' ? 5 : scenario === 'jitter' ? 1 + rng.nextInt(3) : rng.nextInt(2));
+  const baseLatencyFrames =
+    opts.baseLatencyFrames ?? (opts.directedProfile === 'burst_jitter' ? 2 : 1 + rng.nextInt(2));
+  const delay = scenario === 'solo_to_2p' ? 0 : (opts.delay ?? 2);
+  const defaultCount = scenario === 'departed_slot_seal' ? 3 : 2;
+  const playerCount =
+    scenario === 'dual_path_switch' || scenario === 'solo_to_2p'
+      ? 2
+      : scenario === 'departed_slot_seal'
+        ? Math.max(3, opts.playerCount ?? 3)
+        : scenario === 'late_join'
+          ? Math.min(3, opts.playerCount ?? 2)
+          : (opts.playerCount ?? defaultCount);
+  const slots = Array.from({ length: playerCount }, (_, idx) => idx);
 
   const net = new LocalFakeNetwork(seed ^ 0x55aa55aa, { baseLatencyFrames, jitterFrames, lossRate });
   const cores: Array<DeterministicFakeCore | undefined> = [undefined, undefined, undefined, undefined];
@@ -203,9 +225,9 @@ export function runDstMatch(seed: number, scenario: DstScenario, opts: DstMatchO
           };
         }
       }
-    } else if (scenario === 'late_join' && tick === 100 && !admittedGuest) {
+    } else if (scenario === 'late_join' && tick === 100 && !admittedGuest && activeSlots.length < 4) {
       admittedGuest = true;
-      const targetSlot = 2;
+      const targetSlot = activeSlots.length;
       const bundle = sessions[0]?.exportAdmissionBundle();
       if (bundle) {
         const core = new DeterministicFakeCore();
@@ -341,7 +363,8 @@ export function runDstMatch(seed: number, scenario: DstScenario, opts: DstMatchO
       const sealFrame = opts.mutantCorruptSealFrame ? Math.max(0, computedSeal - 2) : computedSeal;
       sessions[0]?.applySealFrame(2, sealFrame);
       sessions[1]?.applySealFrame(2, opts.mutantCorruptSealFrame ? computedSeal : sealFrame);
-      activeSlots = [0, 1];
+      if (sessions[3]) sessions[3].applySealFrame(2, sealFrame);
+      activeSlots = activeSlots.filter((s) => s !== 2);
     }
 
     let anyStepped = false;
@@ -445,6 +468,7 @@ export function runDstMatch(seed: number, scenario: DstScenario, opts: DstMatchO
   const refFrame = refCore.getFrame();
   const refHash = refCore.getConfirmedHashes();
   let totalRollbacks = 0;
+  let maxRollbackDepth = 0;
 
   if (refFrame < totalFrames) {
     for (const slot of activeSlots) sessions[slot]?.destroy();
@@ -455,6 +479,7 @@ export function runDstMatch(seed: number, scenario: DstScenario, opts: DstMatchO
       scenario,
       finalFrame: refFrame,
       rollbacks: 0,
+      maxRollbackDepth: 0,
     };
   }
 
@@ -463,6 +488,7 @@ export function runDstMatch(seed: number, scenario: DstScenario, opts: DstMatchO
     const core = cores[slot];
     if (!sess || !core) continue;
     totalRollbacks += sess.stats.rollbacks;
+    if (sess.stats.maxRollbackDepth > maxRollbackDepth) maxRollbackDepth = sess.stats.maxRollbackDepth;
     if (core.getFrame() < totalFrames || core.getFrame() !== refFrame) {
       for (const s of activeSlots) sessions[s]?.destroy();
       return {
@@ -472,6 +498,7 @@ export function runDstMatch(seed: number, scenario: DstScenario, opts: DstMatchO
         scenario,
         finalFrame: core.getFrame(),
         rollbacks: totalRollbacks,
+        maxRollbackDepth,
       };
     }
     const h = core.getConfirmedHashes();
@@ -484,6 +511,7 @@ export function runDstMatch(seed: number, scenario: DstScenario, opts: DstMatchO
         scenario,
         finalFrame: core.getFrame(),
         rollbacks: totalRollbacks,
+        maxRollbackDepth,
       };
     }
     sess.destroy();
@@ -496,5 +524,6 @@ export function runDstMatch(seed: number, scenario: DstScenario, opts: DstMatchO
     scenario,
     finalFrame: refFrame,
     rollbacks: totalRollbacks,
+    maxRollbackDepth,
   };
 }
