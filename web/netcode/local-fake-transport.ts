@@ -44,9 +44,13 @@ export class SeededRng {
 
   nextInt(maxExclusive: number): number {
     if (maxExclusive <= 1) return 0;
-    return this.nextUint32() % maxExclusive;
+    const u = this.nextUint32();
+    return (maxExclusive & (maxExclusive - 1)) === 0 ? u & (maxExclusive - 1) : u % maxExclusive;
   }
 }
+
+const WHEEL_SIZE = 16;
+const WHEEL_MASK = WHEEL_SIZE - 1;
 
 /**
  * Deterministic in-memory LocalFakeTransport hub (ADR v3.1 Phase 1A, D20).
@@ -59,7 +63,11 @@ export class LocalFakeNetwork {
   private readonly peers: Array<FakePeerEndpoint | undefined> = Array.from({ length: 8 });
   private readonly peerSlots: number[] = [];
   private readonly disconnectedMask = new Uint8Array(8);
-  private readonly inputQueue: QueuedInput[] = [];
+  private readonly wheelRoute: number[][] = Array.from({ length: WHEEL_SIZE }, () => []);
+  private readonly wheelPayload: Uint8Array[][] = Array.from({ length: WHEEL_SIZE }, () => []);
+  private readonly inputOverflow: QueuedInput[] = [];
+  private inFlightInputs = 0;
+  private delivering = false;
   private readonly controlQueue: QueuedControl[] = [];
 
   constructor(seed: number, profile: FakeLinkProfile) {
@@ -98,8 +106,16 @@ export class LocalFakeNetwork {
       if (this.disconnectedMask[toSlot] === 1) continue;
       if (lossRate > 0 && this.rng.nextFloat() < lossRate) continue;
       const jitter = jitterFrames > 0 ? this.rng.nextInt(jitterFrames + 1) : 0;
-      const deliverAtTick = this.tick + baseLatency + jitter;
-      this.inputQueue.push({ deliverAtTick, fromSlot, toSlot, payload });
+      const delay = baseLatency + jitter;
+      if (delay < WHEEL_SIZE) {
+        const targetTick = delay <= 0 ? (this.delivering ? this.tick : this.tick + 1) : this.tick + delay;
+        const b = targetTick & WHEEL_MASK;
+        this.wheelRoute[b]!.push((fromSlot << 3) | toSlot);
+        this.wheelPayload[b]!.push(payload);
+        this.inFlightInputs += 1;
+      } else {
+        this.inputOverflow.push({ deliverAtTick: this.tick + delay, fromSlot, toSlot, payload });
+      }
     }
   }
 
@@ -121,31 +137,56 @@ export class LocalFakeNetwork {
   stepNetwork(): void {
     this.tick += 1;
 
-    let remainingInputs = 0;
-    for (let i = 0; i < this.inputQueue.length; i += 1) {
-      const item = this.inputQueue[i]!;
-      if (item.deliverAtTick <= this.tick) {
-        if (this.disconnectedMask[item.toSlot] !== 1) {
-          this.peers[item.toSlot]?.deliverInput(item.fromSlot, item.payload);
+    const b = this.tick & WHEEL_MASK;
+    const routeArr = this.wheelRoute[b]!;
+    const payloadArr = this.wheelPayload[b]!;
+    if (routeArr.length > 0) {
+      this.delivering = true;
+      try {
+        for (let i = 0; i < routeArr.length; i += 1) {
+          const route = routeArr[i]!;
+          const toSlot = route & 7;
+          if (this.disconnectedMask[toSlot] !== 1) {
+            this.peers[toSlot]?.deliverInput(route >>> 3, payloadArr[i]!);
+          }
         }
-      } else {
-        this.inputQueue[remainingInputs++] = item;
+      } finally {
+        this.inFlightInputs -= routeArr.length;
+        routeArr.length = 0;
+        payloadArr.length = 0;
+        this.delivering = false;
       }
     }
-    this.inputQueue.length = remainingInputs;
 
-    let remainingControl = 0;
-    for (let i = 0; i < this.controlQueue.length; i += 1) {
-      const item = this.controlQueue[i]!;
-      if (item.deliverAtTick <= this.tick) {
-        if (this.disconnectedMask[item.toSlot] !== 1) {
-          this.peers[item.toSlot]?.deliverControl(item.fromSlot, item.message);
+    if (this.inputOverflow.length > 0) {
+      let remainingInputs = 0;
+      for (let i = 0; i < this.inputOverflow.length; i += 1) {
+        const item = this.inputOverflow[i]!;
+        if (item.deliverAtTick <= this.tick) {
+          if (this.disconnectedMask[item.toSlot] !== 1) {
+            this.peers[item.toSlot]?.deliverInput(item.fromSlot, item.payload);
+          }
+        } else {
+          this.inputOverflow[remainingInputs++] = item;
         }
-      } else {
-        this.controlQueue[remainingControl++] = item;
       }
+      this.inputOverflow.length = remainingInputs;
     }
-    this.controlQueue.length = remainingControl;
+
+    if (this.controlQueue.length > 0) {
+      let remainingControl = 0;
+      for (let i = 0; i < this.controlQueue.length; i += 1) {
+        const item = this.controlQueue[i]!;
+        if (item.deliverAtTick <= this.tick) {
+          if (this.disconnectedMask[item.toSlot] !== 1) {
+            this.peers[item.toSlot]?.deliverControl(item.fromSlot, item.message);
+          }
+        } else {
+          this.controlQueue[remainingControl++] = item;
+        }
+      }
+      this.controlQueue.length = remainingControl;
+    }
   }
 
   getEstimatedRttMs(): number {
@@ -153,7 +194,7 @@ export class LocalFakeNetwork {
   }
 
   hasInFlight(): boolean {
-    return this.inputQueue.length > 0 || this.controlQueue.length > 0;
+    return this.inFlightInputs > 0 || this.inputOverflow.length > 0 || this.controlQueue.length > 0;
   }
 }
 

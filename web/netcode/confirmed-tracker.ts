@@ -19,20 +19,20 @@ export class ConfirmedTracker {
   private readonly highestContiguous = new Int32Array(MAX_PLAYERS).fill(-1);
   private readonly peerAckFrame = new Int32Array(MAX_PLAYERS).fill(-1);
   private readonly sealFrames = new Int32Array(MAX_PLAYERS).fill(-1);
+  private cachedConfirmed = -1;
 
   constructor(attemptId: number, localSlot: number, activeSlots: readonly number[], seedFrame = -1) {
     this.attemptId = attemptId;
     this.localSlot = localSlot;
     this.ringFrames = new Int32Array(MAX_PLAYERS * INPUT_RING_CAP).fill(-1);
-    const inputs: Array<N64Input | undefined> = [];
-    inputs.length = MAX_PLAYERS * INPUT_RING_CAP;
-    this.ringInputs = inputs;
+    this.ringInputs = new Array<N64Input | undefined>(MAX_PLAYERS * INPUT_RING_CAP).fill(undefined);
     for (const slot of activeSlots) {
       this.activeMask[slot] = 1;
       this.activeList.push(slot);
       this.highestContiguous[slot] = seedFrame;
       this.peerAckFrame[slot] = seedFrame;
     }
+    this.recomputeConfirmed();
   }
 
   addSlot(slot: number, seedFrame: number): void {
@@ -47,12 +47,14 @@ export class ConfirmedTracker {
       this.peerAckFrame[slot] = seedFrame;
     }
     this.sealFrames[slot] = -1;
+    this.recomputeConfirmed();
   }
 
   /** Record a real authored input for `(slot, frame)`. Returns true if newly stored. */
   recordInput(slot: number, frame: number, input: N64Input): boolean {
     if (frame < 0 || slot < 0 || slot >= MAX_PLAYERS) return false;
-    if (frame <= (this.highestContiguous[slot] ?? -1)) return false;
+    const prevContig = this.highestContiguous[slot] ?? -1;
+    if (frame <= prevContig) return false;
     const seal = this.sealFrames[slot] ?? -1;
     if (seal >= 0 && frame >= seal) return false;
 
@@ -63,11 +65,14 @@ export class ConfirmedTracker {
     this.ringFrames[idx] = frame;
     this.ringInputs[idx] = input;
 
-    let contig = this.highestContiguous[slot] ?? -1;
+    let contig = prevContig;
     while (this.ringFrames[base + ((contig + 1) & INPUT_RING_MASK)] === contig + 1) {
       contig += 1;
     }
-    this.highestContiguous[slot] = contig;
+    if (contig !== prevContig) {
+      this.highestContiguous[slot] = contig;
+      this.recomputeConfirmed();
+    }
     return true;
   }
 
@@ -98,6 +103,7 @@ export class ConfirmedTracker {
     if ((this.highestContiguous[departedSlot] ?? -1) >= sealFrame) {
       this.highestContiguous[departedSlot] = sealFrame - 1;
     }
+    this.recomputeConfirmed();
   }
 
   getSealFrame(slot: number): number {
@@ -123,6 +129,10 @@ export class ConfirmedTracker {
   }
 
   getLocalConfirmedFrame(): number {
+    return this.cachedConfirmed;
+  }
+
+  private recomputeConfirmed(): void {
     let minFrame = Number.MAX_SAFE_INTEGER;
     for (let i = 0; i < this.activeList.length; i += 1) {
       const slot = this.activeList[i]!;
@@ -131,7 +141,8 @@ export class ConfirmedTracker {
       const effective = seal >= 0 && contig >= seal - 1 ? Number.MAX_SAFE_INTEGER : contig;
       if (effective < minFrame) minFrame = effective;
     }
-    return minFrame === Number.MAX_SAFE_INTEGER ? (this.highestContiguous[this.localSlot] ?? -1) : minFrame;
+    this.cachedConfirmed =
+      minFrame === Number.MAX_SAFE_INTEGER ? (this.highestContiguous[this.localSlot] ?? -1) : minFrame;
   }
 
   getGloballyAckedFrame(): number {
@@ -178,5 +189,6 @@ export class ConfirmedTracker {
       this.peerAckFrame[slot] = clamped;
     }
     for (const [slot, f, inp] of saved) this.recordInput(slot, f, inp);
+    this.recomputeConfirmed();
   }
 }

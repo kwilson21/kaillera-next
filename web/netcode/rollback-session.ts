@@ -4,7 +4,7 @@ import { NEUTRAL_INPUT, inputsEqual, type N64Input } from '../../shared/protocol
 import { validateAdmissionBundle, type AdmissionBundle } from './admission.ts';
 import { ConfirmedTracker } from './confirmed-tracker.ts';
 import { RollbackWireTransport, decodeValidatedRemoteInput, encodeGapAskReplyPacket } from './rollback-send-policy.ts';
-import { SnapshotRing } from './snapshot-ring.ts';
+import { SlotInputMap, SnapshotRing } from './snapshot-ring.ts';
 import { MAX_FUTURE_REMOTE_WINDOW, SymmetricGgpoTracker } from './symmetric-ggpo.ts';
 import type {
   CoreSnapshot,
@@ -44,7 +44,7 @@ export class RollbackSession {
   private readonly mutantSkipTagSeed: boolean;
   private readonly inputEq: (a: N64Input, b: N64Input) => boolean;
   private readonly snapshots = new SnapshotRing();
-  private readonly scratchFrameInputs = new Map<number, N64Input>();
+  private readonly scratchFrameInputs = new SlotInputMap();
   private readonly lastPredicted: Array<N64Input> = [NEUTRAL_INPUT, NEUTRAL_INPUT, NEUTRAL_INPUT, NEUTRAL_INPUT];
   private readonly confirmedHashes = new Map<number, { readonly rdramHash: number; readonly cpuHash: number }>();
   private readonly publishedHashFrames = new Set<number>();
@@ -268,7 +268,7 @@ export class RollbackSession {
     this.snapshots.setAppliedTag(currentFrame, currentFrame - this.delay);
     this.core.stepFrame(inputs, false);
     this.saveRingSnapshot(currentFrame + 1);
-    this.publishConfirmedHashes();
+    this.publishConfirmedHashes(confirmed);
 
     return didReplay ? 'replayed-and-stepped' : 'stepped';
   }
@@ -314,17 +314,17 @@ export class RollbackSession {
     [this.unsubInputs, this.unsubControl] = [null, null];
   }
 
-  private resolveInputsForFrame(frame: number): Map<number, N64Input> {
+  private resolveInputsForFrame(frame: number): ReadonlyMap<number, N64Input> {
     const out = this.scratchFrameInputs;
-    out.clear();
+    out.reset();
     for (let i = 0; i < this.activeSlots.length; i += 1) {
       const slot = this.activeSlots[i]!;
       const real = this.tracker.getInput(slot, frame);
       if (real) {
         this.lastPredicted[slot] = real;
-        out.set(slot, real);
+        out.setSlot(slot, real);
       } else {
-        out.set(slot, this.lastPredicted[slot] ?? NEUTRAL_INPUT);
+        out.setSlot(slot, this.lastPredicted[slot] ?? NEUTRAL_INPUT);
       }
     }
     return out;
@@ -473,8 +473,7 @@ export class RollbackSession {
     this.snapshots.save(frame, this.core.saveSnapshot(), this.delay);
   }
 
-  private publishConfirmedHashes(): void {
-    const confirmed = this.tracker.getLocalConfirmedFrame();
+  private publishConfirmedHashes(confirmed: number): void {
     if (confirmed <= 0 || this.hashCadence <= 0) return;
     const bucket = Math.floor(confirmed / this.hashCadence) * this.hashCadence;
     if (bucket <= 0 || this.publishedHashFrames.has(bucket)) return;
