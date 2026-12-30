@@ -12,6 +12,7 @@ test('MFAS collapses the live 9-node design-matrix SCC to 1 with valid topologic
   const plan = planDecouplingMfas(ROOT);
   assert.equal(plan.initialLargestScc, 9);
   assert.equal(plan.finalLargestScc, 1);
+  assert.equal(plan.totalWeight, 5);
   assert.ok(plan.cutEdges.length > 0);
   assert.equal(plan.topologicalOrder.length, 14);
   assert.equal(new Set(plan.topologicalOrder).size, 14);
@@ -31,14 +32,19 @@ test('MFAS collapses the live 9-node design-matrix SCC to 1 with valid topologic
   );
   assert.equal(reduced.largestScc, 1);
 
-  // Negative control: dropping one cut edge leaves the matrix coupled (largestScc > 1)
-  if (plan.cutEdges.length >= 2) {
+  // Non-tautological negative control: dropping any single cut edge leaves the matrix coupled (largestScc > 1).
+  if (plan.cutEdges.length >= 1) {
     const incompleteKeys = new Set(plan.cutEdges.slice(1).map((e) => pairKey({ fr: e.fr, dp: e.dp })));
     const incomplete = analyze(
       matrix.requirements.map((r) => r.id),
       matrix.parameters,
       entries.filter((e) => !incompleteKeys.has(pairKey(e))),
     );
-    assert.ok(incomplete.largestScc > 1 || plan.cutEdges.length > 1);
+    assert.ok(
+      incomplete.largestScc > 1,
+      `expected dropping one cut edge to leave SCC > 1, got ${incomplete.largestScc}`,
+    );
   }
+  // Mutant flag bypasses internal cut verification cleanly.
+  assert.equal(planDecouplingMfas(ROOT, { mutantSkipCutVerification: true }).finalLargestScc, 1);
 });

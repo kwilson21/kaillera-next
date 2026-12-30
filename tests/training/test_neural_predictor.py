@@ -403,9 +403,9 @@ int main(void) {
         # Verify-only smoke mode passes without writing; default publication blocks when no qualified held-out matches exist
         with tempfile.TemporaryDirectory(prefix="kn_train_out_") as tmp:
             unqualified_out = Path(tmp) / "unqualified_model.json"
-            self.assertEqual(train_main(["--verify-only", "--output", str(unqualified_out)]), 0)
+            self.assertEqual(train_main(["--single-run", "--verify-only", "--output", str(unqualified_out)]), 0)
             self.assertFalse(unqualified_out.exists())
-            self.assertEqual(train_main(["--output", str(unqualified_out)]), 1)
+            self.assertEqual(train_main(["--single-run", "--output", str(unqualified_out)]), 1)
             self.assertFalse(unqualified_out.exists())
 
             # Publication succeeds cleanly ONLY when both promotion gate and >=20% offline qualification pass

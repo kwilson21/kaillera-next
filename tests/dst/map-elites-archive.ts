@@ -68,6 +68,10 @@ export class MapElitesArchive {
     return [...this.cells.values()];
   }
 
+  cellKeyList(): string[] {
+    return [...this.cellKeys];
+  }
+
   record(genome: DstFaultGenome, metrics: DstCellMetrics): boolean {
     const key = cellKeyFor(genome, metrics);
     const fitness = fitnessOf(genome, metrics);
@@ -86,7 +90,7 @@ export class MapElitesArchive {
 
   pickParent(rng: SeededRng): DstFaultGenome | null {
     if (this.cellKeys.length === 0) return null;
-    const key = this.cellKeys[rng.nextInt(this.cellKeys.length - 1)]!;
+    const key = this.cellKeys[rng.nextInt(this.cellKeys.length)]!;
     return this.cells.get(key)?.genome ?? null;
   }
 }
@@ -112,22 +116,22 @@ export function seedInitialGenomes(baseSeed: number): DstFaultGenome[] {
 }
 
 export function mutateGenome(parent: DstFaultGenome, rng: SeededRng, nextSeed: number): DstFaultGenome {
-  const scenario = (rng.nextUint32() & 3) === 0 ? SCENARIOS[rng.nextInt(SCENARIOS.length - 1)]! : parent.scenario;
+  const scenario = (rng.nextUint32() & 3) === 0 ? SCENARIOS[rng.nextInt(SCENARIOS.length)]! : parent.scenario;
   let playerCount: 2 | 3 | 4 = parent.playerCount;
   if ((rng.nextUint32() & 3) === 0) {
-    const pick = rng.nextInt(2);
+    const pick = rng.nextInt(3);
     playerCount = pick === 0 ? 2 : pick === 1 ? 3 : 4;
   }
   if (scenario === 'departed_slot_seal' && playerCount < 3) playerCount = 3;
   if ((scenario === 'dual_path_switch' || scenario === 'solo_to_2p') && playerCount !== 2) playerCount = 2;
   if (scenario === 'late_join' && playerCount >= 4) playerCount = 3;
 
-  const delay = scenario === 'solo_to_2p' ? 0 : Math.max(1, Math.min(6, parent.delay + rng.nextInt(2) - 1));
+  const delay = scenario === 'solo_to_2p' ? 0 : Math.max(1, Math.min(6, parent.delay + rng.nextInt(3) - 1));
   const lossRate = Math.max(0, Math.min(0.08, parent.lossRate + (rng.nextFloat() - 0.5) * 0.04));
-  const jitterFrames = Math.max(0, Math.min(5, parent.jitterFrames + rng.nextInt(2) - 1));
-  const baseLatencyFrames = Math.max(1, Math.min(3, parent.baseLatencyFrames + rng.nextInt(2) - 1));
+  const jitterFrames = Math.max(0, Math.min(5, parent.jitterFrames + rng.nextInt(3) - 1));
+  const baseLatencyFrames = Math.max(1, Math.min(3, parent.baseLatencyFrames + rng.nextInt(3) - 1));
   const directedProfile =
-    (rng.nextUint32() & 3) === 0 ? PROFILES[rng.nextInt(PROFILES.length - 1)]! : parent.directedProfile;
+    (rng.nextUint32() & 3) === 0 ? PROFILES[rng.nextInt(PROFILES.length)]! : parent.directedProfile;
 
   return { seed: nextSeed, scenario, playerCount, delay, lossRate, jitterFrames, baseLatencyFrames, directedProfile };
 }

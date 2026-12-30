@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  compareBenchmarkFiles,
   evaluatePairedMsprt,
   MultiFidelityBenchScreener,
   V2_GQI_METRIC_SPECS,
@@ -146,4 +147,110 @@ test('MultiFidelityBenchScreener prunes dominated and infeasible configs before 
     ['best-fast', 'alt-bw'],
   );
   assert.deepEqual(prunedIds, ['dominated', 'infeasible']);
+});
+
+test('paired mSPRT confidence radius scales proportionally across metric magnitudes (sigma2 numerator fix)', () => {
+  const mkSamples = (scale: number): PairedSample[] =>
+    Array.from({ length: 10 }, (_, idx) => ({
+      seed: idx + 1,
+      baselineValue: 10 * scale,
+      candidateValue: (10 + (idx % 2 === 0 ? 0.5 : -0.5)) * scale,
+      baselineDelayFrames: 1,
+      candidateDelayFrames: 1,
+      failedRollbacks: 0,
+      resyncs: 0,
+      hashMismatches: 0,
+    }));
+  const unit = evaluatePairedMsprt({ metric: 'm', direction: 1, absFloor: 1, relFraction: 0.1 }, mkSamples(1), {
+    alpha: 0.05,
+    metricCount: 4,
+  });
+  const micro = evaluatePairedMsprt({ metric: 'm', direction: 1, absFloor: 1e-3, relFraction: 0.1 }, mkSamples(1e-3), {
+    alpha: 0.05,
+    metricCount: 4,
+  });
+  const macro = evaluatePairedMsprt({ metric: 'm', direction: 1, absFloor: 1e3, relFraction: 0.1 }, mkSamples(1e3), {
+    alpha: 0.05,
+    metricCount: 4,
+  });
+  assert.ok(Math.abs(micro.halfWidth / unit.halfWidth - 1e-3) < 1e-9);
+  assert.ok(Math.abs(macro.halfWidth / unit.halfWidth - 1e3) < 1e-6);
+  assert.equal(micro.decision, unit.decision);
+  assert.equal(macro.decision, unit.decision);
+});
+
+test('compareBenchmarkFiles fails closed on empty/missing metrics, duplicate seeds, NaN, and candidate hard gates', () => {
+  const base = JSON.stringify({
+    metrics: [
+      {
+        metric: 'applicationRttMs',
+        direction: 1,
+        absFloor: 10,
+        relFraction: 0.1,
+        samples: [
+          { seed: 1, value: 40, delayFrames: 1, failedRollbacks: 1 },
+          { seed: 2, value: 40, delayFrames: 1 },
+        ],
+      },
+    ],
+  });
+  assert.equal(compareBenchmarkFiles(JSON.stringify({ metrics: [] }), base).status, 'invalid');
+  assert.equal(compareBenchmarkFiles(base, JSON.stringify({ metrics: [] })).status, 'invalid');
+  assert.equal(
+    compareBenchmarkFiles(
+      base,
+      JSON.stringify({
+        metrics: [
+          {
+            metric: 'applicationRttMs',
+            direction: 1,
+            absFloor: 10,
+            relFraction: 0.1,
+            samples: [
+              { seed: 1, value: 40, delayFrames: 1 },
+              { seed: 1, value: 40, delayFrames: 1 },
+            ],
+          },
+        ],
+      }),
+    ).status,
+    'invalid',
+  );
+  // Baseline-only failedRollback must NOT blame candidate.
+  const candClean = JSON.stringify({
+    metrics: [
+      {
+        metric: 'applicationRttMs',
+        direction: 1,
+        absFloor: 10,
+        relFraction: 0.1,
+        samples: [
+          { seed: 1, value: 40, delayFrames: 1 },
+          { seed: 2, value: 40, delayFrames: 1 },
+        ],
+      },
+    ],
+  });
+  assert.notEqual(compareBenchmarkFiles(base, candClean).status, 'regression');
+
+  // Non-finite alpha/tau/value returns invalid.
+  assert.equal(
+    evaluatePairedMsprt(
+      { metric: 'm', direction: 1, absFloor: 1, relFraction: 0.1 },
+      [
+        {
+          seed: 1,
+          baselineValue: Number.NaN,
+          candidateValue: 1,
+          baselineDelayFrames: 1,
+          candidateDelayFrames: 1,
+          failedRollbacks: 0,
+          resyncs: 0,
+          hashMismatches: 0,
+        },
+      ],
+      { alpha: Number.NaN },
+    ).decision,
+    'invalid',
+  );
 });

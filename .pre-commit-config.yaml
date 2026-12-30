@@ -29,7 +29,7 @@ repos:
         name: V2 Agentic Tabu & Zero-Orphan Gate
         entry: node scripts/check-agentic-promotion.ts --staged
         language: system
-        files: ^(web/(netcode|transport|workers|audio|input|demo|play|lobby|join|landing|site|admin|streaming|ui)|shared|worker|scripts)/.*\.ts$
+        files: ^(core|tools/training|shared|worker)/|^(web/(netcode|transport|workers|audio|input|demo|play|lobby|join|landing|site|admin|streaming|ui)|scripts)/.*\.(ts|mjs|mts)$
         pass_filenames: false
       - id: check-hash-citations
         name: Hash registry citation check

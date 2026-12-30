@@ -1,7 +1,8 @@
 // Build the TypeScript bundles into web/static/dist/ (gitignored) and stage Worker assets in web/dist/.
 // Run `npm run build` after fresh checkout or changes to web/src/ or v2 web/ modules.
-import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { cpSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { resolve, sep } from 'node:path';
 import { build } from 'esbuild';
 import { fileURLToPath } from 'node:url';
 
@@ -107,11 +108,53 @@ if (emitV2Metafile && metafilePath) {
   const merged = { inputs: {}, outputs: {} };
   for (const res of buildResults.slice(LEGACY_IIFE_BUNDLES.length)) {
     if (!res.metafile) continue;
-    Object.assign(merged.inputs, res.metafile.inputs);
+    for (const [key, info] of Object.entries(res.metafile.inputs)) {
+      const existing = merged.inputs[key];
+      if (!existing) {
+        merged.inputs[key] = { ...info, imports: [...(info.imports ?? [])] };
+      } else {
+        const seen = new Set((existing.imports ?? []).map((imp) => `${imp.kind ?? ''}:${imp.path}`));
+        const combined = [...(existing.imports ?? [])];
+        for (const imp of info.imports ?? []) {
+          const k = `${imp.kind ?? ''}:${imp.path}`;
+          if (!seen.has(k)) {
+            seen.add(k);
+            combined.push(imp);
+          }
+        }
+        existing.imports = combined;
+      }
+    }
     Object.assign(merged.outputs, res.metafile.outputs);
   }
   const resolvedMeta = resolve(root, metafilePath);
-  mkdirSync(resolve(resolvedMeta, '..'), { recursive: true });
+  const rootReal = realpathSync(root);
+  const tmpReal = realpathSync(tmpdir());
+  const allowedReal = [
+    rootReal,
+    tmpReal,
+    ...(process.platform !== 'win32' && existsSync('/tmp') ? [realpathSync('/tmp')] : []),
+  ];
+  const allowedLexical = [root, tmpdir(), ...(process.platform !== 'win32' ? ['/tmp'] : []), ...allowedReal];
+  const parentDir = resolve(resolvedMeta, '..');
+  const inside = (base, target) => target === base || target.startsWith(`${base}${sep}`);
+  if (!allowedLexical.some((b) => inside(b, resolvedMeta))) {
+    throw new Error(`Refusing --metafile write outside workspace or tmpdir: ${resolvedMeta}`);
+  }
+  mkdirSync(parentDir, { recursive: true });
+  const realParent = realpathSync(parentDir);
+  if (!allowedReal.some((b) => inside(b, realParent))) {
+    throw new Error(`Refusing --metafile write through symlink outside workspace or tmpdir: ${resolvedMeta}`);
+  }
+  let isTargetLink = false;
+  try {
+    isTargetLink = lstatSync(resolvedMeta).isSymbolicLink();
+  } catch {
+    isTargetLink = false;
+  }
+  if (isTargetLink) {
+    throw new Error(`Refusing --metafile write through symlink target: ${resolvedMeta}`);
+  }
   writeFileSync(resolvedMeta, `${JSON.stringify(merged, null, 2)}\n`);
 }
 

@@ -1,12 +1,19 @@
 import { execFileSync } from 'node:child_process';
 import { appendFileSync } from 'node:fs';
 import {
+  BRIDGE_RULES,
   buildImpactGraph,
+  discoverPyTrainingTests,
+  isMainModule,
   KNOWN_SAFE_NON_CODE_PATTERNS,
   ROOT,
+  takeFlagValue,
   toPosix,
   V1_BROWSER_PATTERNS,
+  V2_BROWSER_PATTERNS,
   V2_MAC_ROM_PATTERNS,
+  V2_TEST_PATTERNS,
+  validateGitRef,
   WILDCARD_PATTERNS,
   type ImpactGraph,
   type SelectImpactedOptions,
@@ -14,9 +21,12 @@ import {
 
 export { buildImpactGraph, type ImpactGraph, type SelectImpactedOptions } from './impact-rules.ts';
 
+const SAFE_ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}(?:[T ][0-9:.+-Z]+)?$/;
+
 export interface ImpactSelection {
   readonly fullSuite: boolean;
   readonly runV1Browser: boolean;
+  readonly runV2Browser: boolean;
   readonly runV2MacRom: boolean;
   readonly dstRequired: boolean;
   readonly tsTests: string[];
@@ -52,7 +62,10 @@ function isMappedFile(relPath: string, graph: ImpactGraph): boolean {
   return (
     graph.knownFiles.has(relPath) ||
     V1_BROWSER_PATTERNS.some((re) => re.test(relPath)) ||
+    V2_BROWSER_PATTERNS.some((re) => re.test(relPath)) ||
     V2_MAC_ROM_PATTERNS.some((re) => re.test(relPath)) ||
+    V2_TEST_PATTERNS.some((re) => re.test(relPath)) ||
+    BRIDGE_RULES.some((r) => r.sourcePattern.test(relPath)) ||
     KNOWN_SAFE_NON_CODE_PATTERNS.some((re) => re.test(relPath))
   );
 }
@@ -62,9 +75,11 @@ export function selectImpactedSuites(
   graph: ImpactGraph,
   options: SelectImpactedOptions = {},
 ): ImpactSelection {
+  const rootDir = options.rootDir ?? ROOT;
   const reasons = new Map<string, string[]>();
   let fullSuite = false;
   let runV1Browser = false;
+  let runV2Browser = false;
   let runV2MacRom = false;
   const reached = new Set<string>();
   const queue: string[] = [];
@@ -77,6 +92,10 @@ export function selectImpactedSuites(
       runV1Browser = true;
       recordReason(reasons, 'runV1Browser', file);
     }
+    if (V2_BROWSER_PATTERNS.some((re) => re.test(file))) {
+      runV2Browser = true;
+      recordReason(reasons, 'runV2Browser', file);
+    }
     if (V2_MAC_ROM_PATTERNS.some((re) => re.test(file))) {
       runV2MacRom = true;
       recordReason(reasons, 'runV2MacRom', file);
@@ -85,16 +104,34 @@ export function selectImpactedSuites(
       if (WILDCARD_PATTERNS.some((re) => re.test(file))) {
         fullSuite = true;
         runV1Browser = true;
+        runV2Browser = true;
         runV2MacRom = true;
         recordReason(reasons, 'fullSuite', `wildcard:${file}`);
       } else if (!isMappedFile(file, graph)) {
         fullSuite = true;
+        runV1Browser = true;
+        runV2Browser = true;
+        runV2MacRom = true;
         recordReason(reasons, 'fullSuite', `unmapped:${file}`);
       }
     }
     if (!reached.has(file)) {
       reached.add(file);
       queue.push(file);
+    }
+    // Apply BRIDGE_RULES dynamically to diff files so core/, tools/training/, and deleted paths link properly.
+    if (!options.mutantDropBridgeEdges) {
+      for (const rule of BRIDGE_RULES) {
+        if (rule.sourcePattern.test(file)) {
+          for (const target of rule.targets) {
+            if (!reached.has(target)) {
+              reached.add(target);
+              queue.push(target);
+              if (target.startsWith('tests/')) recordReason(reasons, target, `bridge:${file}`);
+            }
+          }
+        }
+      }
     }
   }
 
@@ -126,12 +163,13 @@ export function selectImpactedSuites(
   const coreTests = pickTests(graph.allCoreTests);
   const pyTrainingTests =
     fullSuite || diffFiles.some((f) => /^(tools\/training\/|tests\/training\/|core\/)/.test(toPosix(f)))
-      ? ['tests/training/test_neural_predictor.py', 'tests/training/test_schema_contract.py']
+      ? discoverPyTrainingTests(rootDir)
       : [];
 
   return {
     fullSuite,
     runV1Browser,
+    runV2Browser,
     runV2MacRom,
     dstRequired: fullSuite || dstTests.length > 0,
     tsTests,
@@ -194,6 +232,9 @@ export function partitionSuitesLpt(
 }
 
 export function backtestSince(sinceDate: string, graph: ImpactGraph, rootDir: string = ROOT): BacktestSummary {
+  if (!SAFE_ISO_DATE_RE.test(sinceDate)) {
+    throw new Error(`Invalid ISO date for --backtest-since: ${sinceDate}`);
+  }
   const raw = execFileSync('git', ['log', `--since=${sinceDate}`, '--name-only', '--format=__COMMIT__%H'], {
     cwd: rootDir,
     encoding: 'utf8',
@@ -221,11 +262,14 @@ export function backtestSince(sinceDate: string, graph: ImpactGraph, rootDir: st
   let macRomTriggered = 0;
 
   for (const c of commits) {
-    const sel = selectImpactedSuites(c.files, graph);
-    if (sel.runV1Browser) v1BrowserTriggered += 1;
+    const fullSel = selectImpactedSuites(c.files, graph, { rootDir });
+    if (fullSel.runV1Browser) v1BrowserTriggered += 1;
     if (c.files.some((f) => /^(server\/|build\/|web\/static\/|web\/src\/)/.test(f))) v1OnlyTriggered += 1;
-    if (sel.runV2MacRom) macRomTriggered += 1;
+    if (fullSel.runV2MacRom) macRomTriggered += 1;
 
+    // Non-tautological recall: hide modified test files and check whether non-test edits pull them via the graph.
+    const nonTestFiles = c.files.filter((f) => !f.startsWith('tests/'));
+    if (nonTestFiles.length === 0) continue;
     const touchedV2Tests = c.files.filter(
       (f) =>
         (f.startsWith('tests/ts/') || f.startsWith('tests/worker/') || f.startsWith('tests/dst/')) &&
@@ -233,8 +277,9 @@ export function backtestSince(sinceDate: string, graph: ImpactGraph, rootDir: st
     );
     const liveTests = touchedV2Tests.filter((f) => graph.knownFiles.has(f));
     if (liveTests.length === 0) continue;
+    const sourceSel = selectImpactedSuites(nonTestFiles, graph, { rootDir });
     testEditingCommits += 1;
-    const selectedSet = new Set<string>([...sel.tsTests, ...sel.workerTests, ...sel.dstTests]);
+    const selectedSet = new Set<string>([...sourceSel.tsTests, ...sourceSel.workerTests, ...sourceSel.dstTests]);
     if (liveTests.every((t) => selectedSet.has(t))) recalledCommits += 1;
     else missed.push(c.sha);
   }
@@ -256,17 +301,26 @@ export function backtestSince(sinceDate: string, graph: ImpactGraph, rootDir: st
   };
 }
 
-function getDiffFiles(base: string, commit?: string): string[] {
-  const args = commit
-    ? ['diff-tree', '--no-commit-id', '--name-only', '-r', commit]
-    : ['diff', '--name-only', `${base}...HEAD`];
-  const raw = execFileSync('git', args, { cwd: ROOT, encoding: 'utf8' });
-  const out: string[] = [];
-  for (const line of raw.split('\n')) {
-    const trimmed = line.trim();
-    if (trimmed.length > 0) out.push(trimmed);
+function getDiffFiles(base: string, commit?: string, workingTree = false): string[] {
+  const out = new Set<string>();
+  const addLines = (raw: string): void => {
+    for (const line of raw.split('\n')) {
+      const trimmed = line.trim();
+      if (trimmed.length > 0) out.add(trimmed);
+    }
+  };
+  if (workingTree) {
+    addLines(
+      execFileSync('git', ['diff', '--name-only', '--no-renames', 'HEAD', '--'], { cwd: ROOT, encoding: 'utf8' }),
+    );
+    addLines(execFileSync('git', ['ls-files', '--others', '--exclude-standard'], { cwd: ROOT, encoding: 'utf8' }));
+    return [...out].sort();
   }
-  return out;
+  const args = commit
+    ? ['diff-tree', '--no-commit-id', '--name-only', '--no-renames', '-r', validateGitRef(commit, '--commit'), '--']
+    : ['diff', '--name-only', '--no-renames', `${validateGitRef(base, '--base')}...HEAD`, '--'];
+  addLines(execFileSync('git', args, { cwd: ROOT, encoding: 'utf8' }));
+  return [...out].sort();
 }
 
 function parseCli(argv: readonly string[]): void {
@@ -274,15 +328,27 @@ function parseCli(argv: readonly string[]): void {
   let commit: string | undefined;
   let githubOutput = '';
   let jsonMode = false;
+  let workingTree = false;
   let metafilePath: string | undefined;
   let backtestDate: string | undefined;
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i]!;
-    if (arg === '--base' && argv[i + 1]) base = argv[++i]!;
-    else if (arg === '--commit' && argv[i + 1]) commit = argv[++i]!;
-    else if (arg === '--github-output' && argv[i + 1]) githubOutput = argv[++i]!;
-    else if (arg === '--metafile' && argv[i + 1]) metafilePath = argv[++i]!;
-    else if (arg === '--backtest-since' && argv[i + 1]) backtestDate = argv[++i]!;
+    if (arg === '--base') {
+      base = validateGitRef(takeFlagValue(argv, i, arg), arg);
+      i += 1;
+    } else if (arg === '--commit') {
+      commit = validateGitRef(takeFlagValue(argv, i, arg), arg);
+      i += 1;
+    } else if (arg === '--github-output') {
+      githubOutput = takeFlagValue(argv, i, arg);
+      i += 1;
+    } else if (arg === '--metafile') {
+      metafilePath = takeFlagValue(argv, i, arg);
+      i += 1;
+    } else if (arg === '--backtest-since') {
+      backtestDate = takeFlagValue(argv, i, arg);
+      i += 1;
+    } else if (arg === '--working-tree') workingTree = true;
     else if (arg === '--json') jsonMode = true;
   }
 
@@ -296,18 +362,23 @@ function parseCli(argv: readonly string[]): void {
       );
     }
     if (summary.missed.length > 0) {
-      console.error(`Missed test commits: ${summary.missed.join(', ')}`);
+      console.error(`Missed test commits (${summary.missed.length}): ${summary.missed.join(', ')}`);
+    }
+    if (summary.recallPct < 85 || summary.v1FalseTriggerEliminatedPct < 70) {
+      console.error(
+        `Backtest threshold failed: recall=${summary.recallPct.toFixed(1)}% (min 85%), v1_avoided=${summary.v1FalseTriggerEliminatedPct.toFixed(1)}% (min 70%)`,
+      );
       process.exitCode = 1;
     }
     return;
   }
 
-  const diffFiles = getDiffFiles(base, commit);
+  const diffFiles = getDiffFiles(base, commit, workingTree);
   const sel = selectImpactedSuites(diffFiles, graph);
   if (githubOutput) {
     appendFileSync(
       githubOutput,
-      `full_suite=${sel.fullSuite}\nrun_v1_browser=${sel.runV1Browser}\nrun_v2_mac_rom=${sel.runV2MacRom}\ndst_required=${sel.dstRequired}\n`,
+      `full_suite=${sel.fullSuite}\nrun_v1_browser=${sel.runV1Browser}\nrun_v2_browser=${sel.runV2Browser}\nrun_v2_mac_rom=${sel.runV2MacRom}\ndst_required=${sel.dstRequired}\n`,
     );
   }
   if (jsonMode) {
@@ -316,6 +387,7 @@ function parseCli(argv: readonly string[]): void {
         {
           fullSuite: sel.fullSuite,
           runV1Browser: sel.runV1Browser,
+          runV2Browser: sel.runV2Browser,
           runV2MacRom: sel.runV2MacRom,
           dstRequired: sel.dstRequired,
           tsTests: sel.tsTests,
@@ -331,11 +403,11 @@ function parseCli(argv: readonly string[]): void {
     );
   } else {
     console.log(
-      `impact-select: fullSuite=${sel.fullSuite} runV1Browser=${sel.runV1Browser} runV2MacRom=${sel.runV2MacRom} ts=${sel.tsTests.length} worker=${sel.workerTests.length} dst=${sel.dstTests.length} core=${sel.coreTests.length}`,
+      `impact-select: fullSuite=${sel.fullSuite} runV1Browser=${sel.runV1Browser} runV2Browser=${sel.runV2Browser} runV2MacRom=${sel.runV2MacRom} ts=${sel.tsTests.length} worker=${sel.workerTests.length} dst=${sel.dstTests.length} core=${sel.coreTests.length}`,
     );
   }
 }
 
-if (import.meta.main) {
+if (isMainModule(import.meta)) {
   parseCli(process.argv.slice(2));
 }

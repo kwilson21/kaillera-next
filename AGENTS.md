@@ -32,9 +32,9 @@
 
 ## V2 Agent Edit & Verification Loop
 
-1. **Scope & Impact:** After editing V2 files, run `npm run impact:select` to execute the exact impacted test subset fastest-first (fails closed to full suite on config/unmapped files).
-2. **Regression & Completeness Gate:** Before opening a PR, run `npm run promotion:full` (Tabu/oscillation guard on churned/reverted files + $\epsilon$-dominance multi-objective metrics against `tests/v2-metrics-baseline.json` + zero-orphan-module coverage check ensuring every new V2 `.ts` file reaches a live test).
-3. **K4 Mutant Proof & Bench Rigor:** Ship a K4 negative-control mutant for new invariants, and use `npm run bench:msprt` (always-valid paired mSPRT) for performance claims rather than fixed-seed majority voting.
+1. **Scope & Impact:** After editing V2 files, run `npm run impact:select -- --working-tree` to print the exact impacted test subset fastest-first (or omit `--working-tree` to diff `origin/main...HEAD`; fails closed to full suite on config/unmapped files).
+2. **Regression & Completeness Gate:** Before opening a PR, run `npm run promotion:full` (Tabu/oscillation guard on churned/reverted files + $\epsilon$-dominance multi-objective metrics against `tests/v2-metrics-baseline.json` + zero-orphan-module coverage check ensuring every new V2 `.ts` file reaches an automated test).
+3. **K4 Mutant Proof & Bench Rigor:** Ship a K4 negative-control mutant for new invariants, and use `npm run bench:msprt -- --baseline <a.json> --candidate <b.json>` (always-valid paired mSPRT) for performance claims rather than fixed-seed majority voting.
 4. **Coupled Refactors:** Run `npm run decoupling:plan` (exact weighted MFAS cut order) before refactoring coupled subsystems, and keep every non-test V2 source file <=500 LOC.
 
 ## Standard Verification Commands
@@ -46,13 +46,13 @@ npm run boundaries:check     # D20 import-graph boundaries, zero window.* & zero
 npm run sql:check            # D4 portable SQL subset check
 npm run instructions:check   # K5 AGENTS.md <-> CLAUDE.md <-> governance/gates.json sync check
 npm run jobs:check           # K6 scheduled-job health check
-npm run impact:select        # Fail-closed V2 impact-graph test selector (fastest-first)
+npm run impact:select        # Print fail-closed V2 impact-graph suites (add -- --working-tree for local edits)
 npm run impact:backtest      # Historical recall & V1 false-trigger backtest since 2026-12-01
 npm run metrics:emit         # Emit deterministic V2 metrics snapshot JSON
 npm run promotion:check      # V2 Tabu + zero-orphan coverage guard (fast, no metrics rerun)
 npm run promotion:full       # Tabu + zero-orphan + epsilon-dominance V2 metrics gate
 npm run decoupling:plan      # Exact weighted MFAS cut order for design-matrix SCC
-npm run bench:msprt          # Always-valid paired mSPRT benchmark comparison
+npm run bench:msprt -- --baseline <a.json> --candidate <b.json>  # Paired mSPRT comparison
 npm run check                # Format, lint (oxlint + anti-slop), typecheck, TS unit tests, build
 ```
 

@@ -268,9 +268,22 @@ export function runDstMatch(seed: number, scenario: DstScenario, opts: DstMatchO
             rollbacks: 0,
           };
         }
-        // Keep admitted guest in simulation and notify existing slots of slot 2's admission.
+        // Keep admitted guest in simulation and notify existing slots of the admitted slot (re-anchor if evicted).
         for (const existingSlot of activeSlots) {
-          sessions[existingSlot]?.admitRemoteSlot(targetSlot, bundle.admissionFrame);
+          const existing = sessions[existingSlot];
+          if (!existing) continue;
+          if (!existing.admitRemoteSlot(targetSlot, bundle.admissionFrame)) {
+            if (!existing.installAdmission(bundle) || !existing.admitRemoteSlot(targetSlot, bundle.admissionFrame)) {
+              return {
+                ok: false,
+                reason: `Existing slot ${existingSlot} failed late-join re-anchor at frame ${bundle.admissionFrame}`,
+                seed,
+                scenario,
+                finalFrame: tick,
+                rollbacks: 0,
+              };
+            }
+          }
         }
         cores[targetSlot] = core;
         sessions[targetSlot] = sess;
@@ -356,15 +369,20 @@ export function runDstMatch(seed: number, scenario: DstScenario, opts: DstMatchO
     } else if (scenario === 'departed_slot_seal' && tick === 120 && departedSlot === null) {
       departedSlot = 2;
       net.disconnectPeer(2);
-      // RoomDO computes sealFrame = max(reported highest contiguous) + 1 across remaining peers [0, 1]
-      const rep0 = sessions[0]?.tracker.getHighestContiguous(2) ?? -1;
-      const rep1 = sessions[1]?.tracker.getHighestContiguous(2) ?? -1;
-      const computedSeal = Math.max(rep0, rep1) + 1;
-      const sealFrame = opts.mutantCorruptSealFrame ? Math.max(0, computedSeal - 2) : computedSeal;
-      sessions[0]?.applySealFrame(2, sealFrame);
-      sessions[1]?.applySealFrame(2, opts.mutantCorruptSealFrame ? computedSeal : sealFrame);
-      if (sessions[3]) sessions[3].applySealFrame(2, sealFrame);
-      activeSlots = activeSlots.filter((s) => s !== 2);
+      // RoomDO computes sealFrame = max(reported highest contiguous) + 1 across ALL surviving peers.
+      const survivors = activeSlots.filter((s) => s !== 2);
+      let maxRep = -1;
+      for (const s of survivors) {
+        const rep = sessions[s]?.tracker.getHighestContiguous(2) ?? -1;
+        if (rep > maxRep) maxRep = rep;
+      }
+      const computedSeal = maxRep + 1;
+      const mutatedSeal = opts.mutantCorruptSealFrame ? Math.max(0, computedSeal - 2) : computedSeal;
+      for (let i = 0; i < survivors.length; i += 1) {
+        const s = survivors[i]!;
+        sessions[s]?.applySealFrame(2, i === 0 ? mutatedSeal : computedSeal);
+      }
+      activeSlots = survivors;
     }
 
     let anyStepped = false;

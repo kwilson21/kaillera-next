@@ -12,6 +12,10 @@ on:
       - 'scripts/browser_shard.py'
       - 'scripts/pytest_browser_shard.py'
       - 'scripts/build-web.mjs'
+      - 'scripts/select-impacted-suites.ts'
+      - 'scripts/impact-rules.ts'
+      - 'shared/**'
+      - 'worker/**'
       - 'web/**'
       - 'server/**'
       - 'tests/**'
@@ -40,6 +44,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       run_v1_browser: ${{ steps.impact.outputs.run_v1_browser }}
+      run_v2_browser: ${{ steps.impact.outputs.run_v2_browser }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -49,14 +54,57 @@ jobs:
           node-version: 24
           cache: npm
       - run: npm ci --ignore-scripts
-      - name: Classify V1 browser suite impact (fail-closed)
+      - name: Classify V1 & V2 browser suite impact (fail-closed)
         id: impact
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
         run: |
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            node scripts/select-impacted-suites.ts --base origin/main --github-output "$GITHUB_OUTPUT"
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            node scripts/select-impacted-suites.ts --base "origin/${BASE_REF:-main}" --github-output "$GITHUB_OUTPUT"
           else
             echo "run_v1_browser=true" >> "$GITHUB_OUTPUT"
+            echo "run_v2_browser=true" >> "$GITHUB_OUTPUT"
           fi
+
+  v2-browser:
+    name: v2-browser
+    needs: detect-v1
+    if: needs.detect-v1.outputs.run_v2_browser == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - name: Install locked Node deps and build bundles
+        run: |
+          npm ci --ignore-scripts
+          npm run build
+      - name: Install Playwright Chromium & WebKit
+        run: DEBIAN_FRONTEND=noninteractive npx playwright install --with-deps chromium webkit
+      - name: Run V2 Playwright Node suites
+        run: |
+          KN_CHROMIUM=$(find "${PLAYWRIGHT_BROWSERS_PATH:-$HOME/.cache/ms-playwright}" -type f \( -name 'chrome-headless-shell' -o -name 'chrome' \) -perm -u+x | head -n 1)
+          if [ ! -x "$KN_CHROMIUM" ]; then
+            echo "::error::Could not find executable Chromium binary under ${PLAYWRIGHT_BROWSERS_PATH:-$HOME/.cache/ms-playwright}"
+            exit 1
+          fi
+          echo "Using Chromium: $KN_CHROMIUM"
+          KN_CHROMIUM="$KN_CHROMIUM" node -e "
+            const fs = require('node:fs');
+            const { execFileSync } = require('node:child_process');
+            const files = fs.readdirSync('tests')
+              .filter((f) => f.startsWith('v2-') && f.endsWith('.test.mjs'))
+              .sort()
+              .map((f) => 'tests/' + f)
+              .filter((p) => /from\s+['\"]playwright['\"]/.test(fs.readFileSync(p, 'utf8')));
+            if (files.length === 0) process.exit(1);
+            console.log('Running ' + files.length + ' V2 Playwright Node suites:', files.join(' '));
+            execFileSync(process.execPath, ['--test', ...files], { stdio: 'inherit' });
+          "
 
   browser:
     name: browser (${{ matrix.shard }}/8)
@@ -109,12 +157,12 @@ jobs:
             const fs = require('node:fs');
             const { execFileSync } = require('node:child_process');
             const files = fs.readdirSync('tests')
-              .filter((f) => f.endsWith('.test.mjs'))
+              .filter((f) => !f.startsWith('v2-') && f.endsWith('.test.mjs'))
               .sort()
               .map((f) => 'tests/' + f)
               .filter((p) => /from\s+['\"]playwright['\"]/.test(fs.readFileSync(p, 'utf8')));
             if (files.length === 0) process.exit(1);
-            console.log('Running ' + files.length + ' Playwright Node suites:', files.join(' '));
+            console.log('Running ' + files.length + ' V1 Playwright Node suites:', files.join(' '));
             execFileSync(process.execPath, ['--test', ...files], { stdio: 'inherit' });
           "
       # Started here rather than by the tests' fixture, so its log is kept and
@@ -154,19 +202,29 @@ jobs:
 
   browser-gate:
     name: browser-gate
-    needs: [detect-v1, browser]
+    needs: [detect-v1, browser, v2-browser]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Evaluate V1 browser suite requirement
+      - name: Evaluate V1 & V2 browser suite requirements
+        env:
+          DETECT_RESULT: ${{ needs.detect-v1.result }}
+          RUN_V1_BROWSER: ${{ needs.detect-v1.outputs.run_v1_browser }}
+          RUN_V2_BROWSER: ${{ needs.detect-v1.outputs.run_v2_browser }}
+          V1_RESULT: ${{ needs.browser.result }}
+          V2_RESULT: ${{ needs.v2-browser.result }}
         run: |
-          if [ "${{ needs.detect-v1.outputs.run_v1_browser }}" != "true" ]; then
-            echo "V1 browser paths untouched; skipping 8-shard V1 Playwright run."
-            exit 0
-          fi
-          if [ "${{ needs.browser.result }}" != "success" ]; then
-            echo "::error::V1 browser matrix result was '${{ needs.browser.result }}' (required: success)."
+          if [ "$DETECT_RESULT" != "success" ]; then
+            echo "::error::detect-v1 result was '$DETECT_RESULT' (required: success)."
             exit 1
           fi
-          echo "V1 browser matrix passed."
+          if [ "$RUN_V2_BROWSER" = "true" ] && [ "$V2_RESULT" != "success" ]; then
+            echo "::error::V2 browser suite result was '$V2_RESULT' (required: success)."
+            exit 1
+          fi
+          if [ "$RUN_V1_BROWSER" = "true" ] && [ "$V1_RESULT" != "success" ]; then
+            echo "::error::V1 browser matrix result was '$V1_RESULT' (required: success)."
+            exit 1
+          fi
+          echo "Browser gate passed (run_v1=$RUN_V1_BROWSER, run_v2=$RUN_V2_BROWSER)."

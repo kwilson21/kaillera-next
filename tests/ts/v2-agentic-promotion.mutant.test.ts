@@ -44,3 +44,24 @@ test('K4 mutant: disabling zero-orphan check misses newly added untested V2 modu
     0,
   );
 });
+
+test('K4 mutant: hard invariant breach (governanceErrors > 0 or NaN) MUST reject promotion', () => {
+  const base = {
+    hardInvariants: { mismatches: 0, mutantsGreen: 0, governanceErrors: 0, boundaryViolations: 0, locViolations: 0 },
+    metrics: { vgpCurveError: 0 },
+  };
+  assert.equal(
+    evaluateMonotonePromotion(base, {
+      ...base,
+      hardInvariants: { ...base.hardInvariants, governanceErrors: 1 },
+    }).approved,
+    false,
+  );
+  assert.equal(
+    evaluateMonotonePromotion(base, {
+      ...base,
+      hardInvariants: { ...base.hardInvariants, locViolations: Number.NaN },
+    }).approved,
+    false,
+  );
+});

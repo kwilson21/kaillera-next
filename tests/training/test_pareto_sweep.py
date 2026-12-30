@@ -13,9 +13,10 @@ from tools.training.pareto_sweep import (
     ParetoCandidate,
     PredictorConfig,
     compute_dominated_hypervolume,
+    extract_metrics,
     run_multifidelity_pareto_sweep,
 )
-from tools.training.train_predictor import NEURAL_WORDS, verify_promotion_gate
+from tools.training.train_predictor import NEURAL_WORDS, run_native_trainer, verify_promotion_gate
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -81,18 +82,49 @@ class ParetoSweepTests(unittest.TestCase):
             elif isinstance(node, ast.ImportFrom) and node.module:
                 self.assertNotIn(node.module.split(".")[0], forbidden)
 
-    def test_epsilon_pareto_archive_filters_dominated_points(self) -> None:
+    def test_epsilon_pareto_archive_filters_dominated_points_and_duplicates(self) -> None:
         archive = EpsilonParetoArchive(epsilon=0.002)
         base_cfg = PredictorConfig(epochs=8, lr=0.03, wrong_alpha=4.0, l2_reg=1e-4)
         dominant = ParetoCandidate(base_cfg, 0, 0.35, 0.32, 0.50, 0.0, True, (), {})
         dominated = ParetoCandidate(base_cfg, 0, 0.30, 0.28, 0.45, 0.01, True, (), {})
+        slightly_worse = ParetoCandidate(base_cfg, 0, 0.349, 0.319, 0.499, 0.001, True, (), {})
         tradeoff = ParetoCandidate(base_cfg, 0, 0.31, 0.34, 0.55, 0.0, True, (), {})
 
         self.assertTrue(archive.add(dominant))
+        self.assertFalse(archive.add(dominant))  # duplicate rejected
         self.assertFalse(archive.add(dominated))
+        self.assertFalse(archive.add(slightly_worse))  # strictly dominated within epsilon rejected
         self.assertTrue(archive.add(tradeoff))
         self.assertEqual(len(archive.feasible_frontier()), 2)
         self.assertGreater(compute_dominated_hypervolume(dominant), compute_dominated_hypervolume(dominated))
+
+        # Hypervolume must NOT distort toward adversarial noise or zero out boundary adv_delta == 0.02
+        strong_boundary = ParetoCandidate(base_cfg, 0, 0.45, 0.45, 0.65, 0.02, True, (), {})
+        weak_clean = ParetoCandidate(base_cfg, 0, 0.05, 0.05, 0.05, 0.0, True, (), {})
+        self.assertGreater(
+            compute_dominated_hypervolume(strong_boundary),
+            compute_dominated_hypervolume(weak_clean),
+        )
+
+    def test_extract_metrics_uses_real_heldout_and_c11_trainer_rejects_bad_scales(self) -> None:
+        res = _fake_result(rb_red=0.10, step_red=0.10, ramp_red=0.30, adv_delta=0.0)
+        res["real_heldout"] = {
+            "predictions": 2500,
+            "stock_rollbacks": 1000,
+            "neural_rollbacks": 600,
+            "stock_steps": 2000,
+            "neural_steps": 1100,
+        }
+        rb_red, step_red, _ramp_red, _adv_delta = extract_metrics(res)
+        self.assertAlmostEqual(rb_red, 0.40)
+        self.assertAlmostEqual(step_red, 0.45)
+
+        # Invalid s1 != 1024 must fail closed, and seed=0 must remain valid (non-zero fallback).
+        import subprocess
+        with self.assertRaises(subprocess.CalledProcessError):
+            run_native_trainer(ProdProfile(), synth_matches=2, epochs=1, s1=512.0)
+        seeded = run_native_trainer(ProdProfile(), synth_matches=2, epochs=1, seed=0)
+        self.assertEqual(len(seeded["weights"]), NEURAL_WORDS)
 
     def test_successive_halving_prunes_rungs_and_rejects_adversarial_regression(self) -> None:
         configs = [

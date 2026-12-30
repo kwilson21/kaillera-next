@@ -9,7 +9,7 @@ export const RB_ROLLBACK_BUDGET_FRAMES = 4;
 const AUTO_DELAY_FRAME_MS = 16.67;
 const JITTER_MIN_SAMPLES = 8;
 const JITTER_IQR_THRESHOLD_MS = 24;
-const CONFORMAL_ALPHA = 0.1;
+const CONFORMAL_ALPHA = 0.15;
 const DESKTOP_STEP_BUDGET_MS = 6.0;
 
 const defaultMonotonicNowMs = (): number =>
@@ -67,6 +67,7 @@ export function computeAutoDelayFrames(
   getPeerRttMs?: ((slot: number) => number | null | undefined) | undefined,
   getPeerRttSamplesMs?: ((slot: number) => readonly number[] | null | undefined) | undefined,
   modeOverride?: string | undefined,
+  getPeerNormalStepMs?: ((slot: number) => number | null | undefined) | undefined,
 ): number {
   if (!view) return SOLO_DELAY;
   let connectedCount = 0;
@@ -82,17 +83,18 @@ export function computeAutoDelayFrames(
   let maxDelay = MIN_DELAY;
   let hasMeasured = false;
   for (const slot of remoteSlots) {
+    const stepMs = getPeerNormalStepMs?.(slot) ?? undefined;
     const samples = getPeerRttSamplesMs?.(slot);
     if (samples && samples.length >= JITTER_MIN_SAMPLES && samples.some((v) => Number.isFinite(v) && v > 0)) {
       hasMeasured = true;
-      const d = computeJitterAwareDelayFrames(samples, mode);
+      const d = computeJitterAwareDelayFrames(samples, mode, stepMs);
       if (d > maxDelay) maxDelay = d;
       continue;
     }
     const rtt = getPeerRttMs?.(slot);
     if (typeof rtt === 'number' && Number.isFinite(rtt) && rtt > 0) {
       hasMeasured = true;
-      const d = computeJitterAwareDelayFrames([rtt], mode);
+      const d = computeJitterAwareDelayFrames([rtt], mode, stepMs);
       if (d > maxDelay) maxDelay = d;
     }
   }
@@ -106,8 +108,8 @@ export class PeerRttHistory {
   private readonly maxSamples: number;
   private readonly minIntervalMs: number;
 
-  constructor(maxSamples = 16, minIntervalMs = 250) {
-    this.maxSamples = Number.isFinite(maxSamples) ? Math.max(1, Math.trunc(maxSamples)) : 16;
+  constructor(maxSamples = 20, minIntervalMs = 250) {
+    this.maxSamples = Number.isFinite(maxSamples) ? Math.max(1, Math.trunc(maxSamples)) : 20;
     this.minIntervalMs = Number.isFinite(minIntervalMs) ? Math.max(0, minIntervalMs) : 250;
   }
 

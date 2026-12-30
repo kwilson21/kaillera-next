@@ -138,3 +138,32 @@ test('tabu guard uses ImpactGraph reachability to recognize paired regression te
   const paired = analyzeTabuOscillations([target, 'tests/ts/v2-control-loops.test.ts'], commits, { graph });
   assert.equal(paired.length, 0);
 });
+
+test('evaluateMonotonePromotion fails closed on missing candidate metrics, NaN values, and non-test filenames', () => {
+  const baseline: PromotionSnapshot = {
+    hardInvariants: CLEAN_INVARIANTS,
+    metrics: { vgpCurveError: 0.0, bandwidthSavingsPct: 85 },
+  };
+  const missingCand: PromotionSnapshot = {
+    hardInvariants: CLEAN_INVARIANTS,
+    metrics: { bandwidthSavingsPct: 85 },
+  };
+  const missingRes = evaluateMonotonePromotion(baseline, missingCand);
+  assert.equal(missingRes.approved, false);
+  assert.match(missingRes.regressions[0] ?? '', /vgpCurveError/);
+
+  const nanRes = evaluateMonotonePromotion(baseline, {
+    hardInvariants: { ...CLEAN_INVARIANTS, governanceErrors: Number.NaN },
+    metrics: { vgpCurveError: Number.NaN, bandwidthSavingsPct: 85 },
+  });
+  assert.equal(nanRes.approved, false);
+  assert.ok(nanRes.hardFailures.length >= 2);
+
+  // Non-test helper under tests/ must NOT satisfy Tabu regression test pairing.
+  const now = 1_700_000_000;
+  const commits: RecentCommitRecord[] = [
+    { sha: 'r1', timestampSec: now - 100, subject: 'revert: old worker change', files: ['web/workers/foo.ts'] },
+  ];
+  assert.equal(analyzeTabuOscillations(['web/workers/foo.ts', 'tests/worker/helper.ts'], commits).length, 1);
+  assert.equal(analyzeTabuOscillations(['web/workers/foo.ts', 'tests/worker/foo-bar.ts'], commits).length, 1);
+});

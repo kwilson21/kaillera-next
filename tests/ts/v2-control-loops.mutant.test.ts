@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { LocalFakeNetwork } from '../../web/netcode/local-fake-transport.ts';
+import { SubFramePhaseTracker } from '../../web/netcode/symmetric-ggpo.ts';
+import { computeJitterAwareDelayFrames } from '../../web/play/auto-delay.ts';
 import { DualPathTransport } from '../../web/transport/dual-path.ts';
 
 function makeMockAdapter(rttGetter: () => number) {
@@ -19,7 +21,7 @@ function makeMockAdapter(rttGetter: () => number) {
   };
 }
 
-test('K4 mutant: disabling CUSUM causes a single transient +35ms RTT spike to tear down direct-1v1', () => {
+test('K4 mutant: collapsing CUSUM threshold causes a single transient +35ms RTT spike to tear down direct-1v1', () => {
   const sfuRtt = 40;
   let directRtt = 25;
   const healthy = new DualPathTransport({
@@ -33,7 +35,7 @@ test('K4 mutant: disabling CUSUM causes a single transient +35ms RTT spike to te
     sfu: makeMockAdapter(() => sfuRtt),
     direct: makeMockAdapter(() => directRtt),
     policy: { activeSlotCount: 2, localSfuOnlyPreferred: false, remoteSfuOnlyPreferred: false },
-    mutantDisableCusum: true,
+    cusumThresholdMs: 0.001,
   });
 
   healthy.beginDirectProbe(0);
@@ -44,6 +46,36 @@ test('K4 mutant: disabling CUSUM causes a single transient +35ms RTT spike to te
   directRtt = 75; // single +35ms spike (> 25ms drift, well below 75ms CUSUM threshold)
   assert.equal(healthy.evaluateHealth(500, 1), 'direct-1v1');
   assert.equal(mutated.evaluateHealth(500, 1), 'sfu');
+  assert.throws(
+    () =>
+      new DualPathTransport({
+        localSlot: 0,
+        sfu: makeMockAdapter(() => sfuRtt),
+        direct: makeMockAdapter(() => directRtt),
+        policy: { activeSlotCount: 2, localSfuOnlyPreferred: false, remoteSfuOnlyPreferred: false },
+        cusumThresholdMs: 0,
+      }),
+    RangeError,
+  );
   healthy.close();
   mutated.close();
+});
+
+test('K4 mutant: skipping stall reset leaves stale PI-PLL integrator wound across a stall', () => {
+  const frameMs = 1000 / 60;
+  const tracker = new SubFramePhaseTracker();
+  for (let i = 0; i < 6; i += 1) {
+    tracker.observeArrival(i * frameMs + 4, i * frameMs, 1, false, frameMs, 1);
+    tracker.consumeNudge(false);
+  }
+  assert.notEqual(tracker.getIntegratorMs(1), 0);
+  tracker.observeArrival(6 * frameMs + 4, 6 * frameMs, 1, true, frameMs, 1);
+  assert.equal(tracker.getIntegratorMs(1), 0);
+});
+
+test('K4 mutant: conformal upper quantile resists single extreme outlier while raw max inflates delay', () => {
+  const samples = [...Array<number>(15).fill(150), 400];
+  const conformalDelay = computeJitterAwareDelayFrames(samples, 'lockstep');
+  const rawMaxDelay = computeJitterAwareDelayFrames([Math.max(...samples)], 'lockstep');
+  assert.ok(conformalDelay < rawMaxDelay, `expected conformal (${conformalDelay}) < rawMax (${rawMaxDelay})`);
 });

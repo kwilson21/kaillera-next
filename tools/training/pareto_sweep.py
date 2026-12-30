@@ -8,16 +8,15 @@ all promotion and determinism gates before selecting a winner.
 from __future__ import annotations
 
 import math
+import subprocess
 import tempfile
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-from tools.training.dataset import MAX_SYNTH_MATCHES, JoinedReplayMatch, ProdProfile, RealRecord
+from tools.training.dataset import MIN_REAL_HELDOUT, MAX_SYNTH_MATCHES, JoinedReplayMatch, ProdProfile, RealRecord
 from tools.training.train_qualification import qualify_for_publication, verify_smoke_replay
-
-_REF_POINT = (-1.0, -1.0, -1.0, -0.02)
 
 
 @dataclass(frozen=True)
@@ -57,38 +56,51 @@ class ParetoCandidate:
 
 def extract_metrics(result: dict[str, Any]) -> tuple[float, float, float, float]:
     """Extract (heldout_rb_red, heldout_step_red, ramp_step_red, adv_step_delta) from trainer output."""
+    real_ho = result.get("real_heldout") or {}
     ho = result["heldout"]
     ramps = result["ramps"]
     adv = result["adversarial"]
-    rb_red = 1.0 - ho["full_rollbacks"] / max(1, ho["stock_rollbacks"])
-    step_red = 1.0 - ho["full_steps"] / max(1, ho["stock_steps"])
+    if real_ho.get("predictions", 0) >= MIN_REAL_HELDOUT:
+        rb_red = 1.0 - real_ho["neural_rollbacks"] / max(1, real_ho["stock_rollbacks"])
+        step_red = 1.0 - real_ho["neural_steps"] / max(1, real_ho["stock_steps"])
+    else:
+        rb_red = 1.0 - ho["full_rollbacks"] / max(1, ho["stock_rollbacks"])
+        step_red = 1.0 - ho["full_steps"] / max(1, ho["stock_steps"])
     ramp_red = 1.0 - ramps["full_steps"] / max(1, ramps["stock_steps"])
     adv_base = adv.get("rl_steps", adv["stock_steps"])
     adv_delta = (adv["full_steps"] - adv_base) / max(1, adv_base)
     return rb_red, step_red, ramp_red, adv_delta
 
 
-def _dominates(a: tuple[float, ...], b: tuple[float, ...], eps: float = 0.0) -> bool:
-    """True when maximization vector `a` epsilon-dominates `b`."""
-    all_ge = all(x + eps >= y for x, y in zip(a, b, strict=True))
-    any_gt = any(x > y + eps for x, y in zip(a, b, strict=True))
-    return all_ge and any_gt
+def _weak_dominates(a: tuple[float, ...], b: tuple[float, ...]) -> bool:
+    """True when maximization vector `a` is >= `b` on every axis (captures dominance and duplicates)."""
+    return all(x >= y for x, y in zip(a, b, strict=True))
+
+
+def _strict_dominates(a: tuple[float, ...], b: tuple[float, ...]) -> bool:
+    """True when maximization vector `a` strictly Pareto-dominates `b`."""
+    return _weak_dominates(a, b) and any(x > y for x, y in zip(a, b, strict=True))
+
+
+def _config_tie_key(cfg: PredictorConfig) -> tuple[float, ...]:
+    return (-cfg.epochs, -cfg.ste_epochs, -cfg.lr, -cfg.wrong_alpha, -cfg.l2_reg, -cfg.s2, -cfg.rl_bias_shift, -cfg.seed)
 
 
 def compute_dominated_hypervolume(candidate: ParetoCandidate, *, ignore_adversarial: bool = False) -> float:
-    """Axis-aligned hypervolume proxy above the conservative floor reference point."""
-    rb_red, step_red, ramp_red, neg_adv = candidate.objectives()
-    vals = (
-        max(0.0, rb_red - _REF_POINT[0]),
-        max(0.0, step_red - _REF_POINT[1]),
-        max(0.0, ramp_red - _REF_POINT[2]),
-        max(0.0, neg_adv - _REF_POINT[3]),
-    )
-    return math.prod(vals[:3]) if ignore_adversarial else math.prod(vals)
+    """Scale-balanced 3D hypervolume above (0, 0, 0) on (rb_red, step_red, ramp_red).
+
+    Adversarial regression (`adv_delta <= 0.02`) is enforced strictly as a hard feasibility gate
+    rather than distorting the hypervolume product across mismatched axis scales.
+    """
+    _ = ignore_adversarial
+    rb_red, step_red, ramp_red, _neg_adv = candidate.objectives()
+    if not (math.isfinite(rb_red) and math.isfinite(step_red) and math.isfinite(ramp_red)):
+        return 0.0
+    return max(0.0, rb_red) * max(0.0, step_red) * max(0.0, ramp_red)
 
 
 class EpsilonParetoArchive:
-    """Maintains a non-dominated epsilon-Pareto frontier, separating feasible and infeasible candidates."""
+    """Maintains a non-dominated Pareto archive with exact dominance pruning and optional epsilon-box dedup."""
 
     def __init__(self, epsilon: float = 0.002) -> None:
         if epsilon < 0.0 or not math.isfinite(epsilon):
@@ -97,14 +109,32 @@ class EpsilonParetoArchive:
         self._feasible: list[ParetoCandidate] = []
         self._infeasible: list[ParetoCandidate] = []
 
+    def _eps_box(self, obj: tuple[float, ...]) -> tuple[int, ...] | None:
+        if self.epsilon <= 0.0:
+            return None
+        return tuple(math.floor(x / self.epsilon) for x in obj)
+
     def add(self, candidate: ParetoCandidate) -> bool:
-        """Insert candidate if not epsilon-dominated within its feasibility class."""
-        bucket = self._feasible if candidate.feasible else self._infeasible
+        """Insert candidate if finite, non-duplicate, and not Pareto-dominated within its feasibility class."""
         obj = candidate.objectives()
+        if not all(math.isfinite(x) for x in obj):
+            return False
+        bucket = self._feasible if candidate.feasible else self._infeasible
+        cand_box = self._eps_box(obj)
+        cand_hv = compute_dominated_hypervolume(candidate)
         for existing in bucket:
-            if _dominates(existing.objectives(), obj, eps=self.epsilon):
+            ex_obj = existing.objectives()
+            if _weak_dominates(ex_obj, obj):
                 return False
-        kept = [existing for existing in bucket if not _dominates(obj, existing.objectives(), eps=0.0)]
+            if cand_box is not None and self._eps_box(ex_obj) == cand_box:
+                if compute_dominated_hypervolume(existing) >= cand_hv:
+                    return False
+        kept = [
+            existing
+            for existing in bucket
+            if not _strict_dominates(obj, existing.objectives())
+            and not (cand_box is not None and self._eps_box(existing.objectives()) == cand_box)
+        ]
         kept.append(candidate)
         if candidate.feasible:
             self._feasible = kept
@@ -113,17 +143,29 @@ class EpsilonParetoArchive:
         return True
 
     def feasible_frontier(self, *, ignore_adversarial: bool = False) -> list[ParetoCandidate]:
-        """Return feasible non-dominated candidates sorted by descending hypervolume."""
+        """Return feasible non-dominated candidates sorted by descending hypervolume with deterministic tie-breaking."""
         return sorted(
             self._feasible,
-            key=lambda c: compute_dominated_hypervolume(c, ignore_adversarial=ignore_adversarial),
+            key=lambda c: (
+                compute_dominated_hypervolume(c, ignore_adversarial=ignore_adversarial),
+                c.heldout_step_red,
+                _config_tie_key(c.config),
+            ),
             reverse=True,
         )
 
     def all_ranked(self) -> list[ParetoCandidate]:
         """Return feasible candidates first, followed by infeasible candidates, by hypervolume."""
-        feas = sorted(self._feasible, key=compute_dominated_hypervolume, reverse=True)
-        infeas = sorted(self._infeasible, key=compute_dominated_hypervolume, reverse=True)
+        feas = sorted(
+            self._feasible,
+            key=lambda c: (compute_dominated_hypervolume(c), c.heldout_step_red, _config_tie_key(c.config)),
+            reverse=True,
+        )
+        infeas = sorted(
+            self._infeasible,
+            key=lambda c: (compute_dominated_hypervolume(c), c.heldout_step_red, _config_tie_key(c.config)),
+            reverse=True,
+        )
         return [*feas, *infeas]
 
 
@@ -196,13 +238,28 @@ def _score_candidate(
 def _rank_for_promotion(
     candidates: list[ParetoCandidate], *, ignore_adversarial_penalty: bool = False
 ) -> list[ParetoCandidate]:
-    """Feasible-first ranking ordered by hypervolume proxy, with soft adversarial penalty."""
-    def key(c: ParetoCandidate) -> tuple[int, float, float]:
+    """Feasible-first ranking ordered by hypervolume proxy, with soft adversarial penalty and tie-breaking."""
+    def key(c: ParetoCandidate) -> tuple[int, float, float, tuple[float, ...]]:
         adv_penalty = 0.0 if ignore_adversarial_penalty else max(0.0, c.adv_step_delta - 0.02) * 10.0
         hv = compute_dominated_hypervolume(c, ignore_adversarial=ignore_adversarial_penalty)
-        return (1 if c.feasible else 0, hv - adv_penalty, c.heldout_step_red)
+        return (1 if c.feasible else 0, hv - adv_penalty, c.heldout_step_red, _config_tie_key(c.config))
 
     return sorted(candidates, key=key, reverse=True)
+
+
+def _safe_eval(
+    cfg: PredictorConfig,
+    rung: int,
+    eval_fn: Callable[[PredictorConfig], dict[str, Any]],
+    gate_fn: Callable[[dict[str, Any]], tuple[bool, list[str]]],
+    *,
+    mutant_ignore_adversarial_gate: bool,
+) -> ParetoCandidate:
+    try:
+        res = eval_fn(cfg)
+    except (subprocess.SubprocessError, OSError, ValueError) as exc:
+        return ParetoCandidate(cfg, rung, 0.0, 0.0, 0.0, 0.0, False, (f"trainer error: {exc}",), {})
+    return _score_candidate(cfg, rung, res, gate_fn, mutant_ignore_adversarial_gate=mutant_ignore_adversarial_gate)
 
 
 def run_multifidelity_pareto_sweep(
@@ -219,17 +276,14 @@ def run_multifidelity_pareto_sweep(
     mutant_ignore_adversarial_gate: bool = False,
 ) -> tuple[ParetoCandidate | None, dict[str, Any]]:
     """Run 3-rung Successive Halving + STE quantization polish + 1D RL-bias polish with an epsilon-Pareto archive."""
-    archive = EpsilonParetoArchive(epsilon=0.002)
     configs0 = rung0_configs if rung0_configs is not None else default_rung0_grid()
     rung_stats: list[dict[str, Any]] = []
 
     # Rung 0: cheap screening across full hyperparameter grid
     rung0_scored = [
-        _score_candidate(cfg, 0, eval_fn(cfg), gate_fn, mutant_ignore_adversarial_gate=mutant_ignore_adversarial_gate)
+        _safe_eval(cfg, 0, eval_fn, gate_fn, mutant_ignore_adversarial_gate=mutant_ignore_adversarial_gate)
         for cfg in configs0
     ]
-    for c in rung0_scored:
-        archive.add(c)
     survivors1 = _rank_for_promotion(
         rung0_scored, ignore_adversarial_penalty=mutant_ignore_adversarial_gate
     )[: max(1, rung1_top_k)]
@@ -252,11 +306,9 @@ def run_multifidelity_pareto_sweep(
             rl_bias_shift=0,
             seed=base.config.seed,
         )
-        cand = _score_candidate(
-            cfg1, 1, eval_fn(cfg1), gate_fn, mutant_ignore_adversarial_gate=mutant_ignore_adversarial_gate
+        rung1_scored.append(
+            _safe_eval(cfg1, 1, eval_fn, gate_fn, mutant_ignore_adversarial_gate=mutant_ignore_adversarial_gate)
         )
-        rung1_scored.append(cand)
-        archive.add(cand)
     survivors2 = _rank_for_promotion(
         rung1_scored, ignore_adversarial_penalty=mutant_ignore_adversarial_gate
     )[: max(1, rung2_top_k)]
@@ -264,12 +316,12 @@ def run_multifidelity_pareto_sweep(
         {"rung": 1, "evaluated": len(rung1_scored), "feasible": sum(1 for c in rung1_scored if c.feasible)}
     )
 
-    # Rung 2: full 30-epoch STE fine-tuning + 1D discrete polish over RL_ACTION bias
+    # Rung 2: full >=30-epoch STE fine-tuning + 1D discrete polish over RL_ACTION bias
     rung2_scored: list[ParetoCandidate] = []
     final_archive = EpsilonParetoArchive(epsilon=0.002)
     for base in survivors2:
         cfg2 = PredictorConfig(
-            epochs=30,
+            epochs=max(base.config.epochs, 30),
             lr=base.config.lr,
             wrong_alpha=base.config.wrong_alpha,
             l2_reg=base.config.l2_reg,
@@ -280,12 +332,10 @@ def run_multifidelity_pareto_sweep(
             rl_bias_shift=0,
             seed=base.config.seed,
         )
-        base_res = eval_fn(cfg2)
-        base_cand = _score_candidate(
-            cfg2, 2, base_res, gate_fn, mutant_ignore_adversarial_gate=mutant_ignore_adversarial_gate
+        base_cand = _safe_eval(
+            cfg2, 2, eval_fn, gate_fn, mutant_ignore_adversarial_gate=mutant_ignore_adversarial_gate
         )
         rung2_scored.append(base_cand)
-        archive.add(base_cand)
         final_archive.add(base_cand)
 
         for shift in bias_shifts:
@@ -303,15 +353,10 @@ def run_multifidelity_pareto_sweep(
                 rl_bias_shift=shift,
                 seed=cfg2.seed,
             )
-            shifted_cand = _score_candidate(
-                shifted_cfg,
-                2,
-                eval_fn(shifted_cfg),
-                gate_fn,
-                mutant_ignore_adversarial_gate=mutant_ignore_adversarial_gate,
+            shifted_cand = _safe_eval(
+                shifted_cfg, 2, eval_fn, gate_fn, mutant_ignore_adversarial_gate=mutant_ignore_adversarial_gate
             )
             rung2_scored.append(shifted_cand)
-            archive.add(shifted_cand)
             final_archive.add(shifted_cand)
 
     rung_stats.append(
@@ -323,7 +368,15 @@ def run_multifidelity_pareto_sweep(
     winner_qual: dict[str, Any] = {}
     winner_reasons: list[str] = []
     matches = heldout_matches or []
-    for cand in final_archive.feasible_frontier(ignore_adversarial=mutant_ignore_adversarial_gate):
+    frontier = final_archive.feasible_frontier(ignore_adversarial=mutant_ignore_adversarial_gate)
+    if not frontier:
+        seen_reasons: list[str] = []
+        for cand in rung2_scored:
+            for r in cand.gate_reasons:
+                if r not in seen_reasons:
+                    seen_reasons.append(r)
+        winner_reasons = seen_reasons or ["No Rung-2 candidate passed promotion gates"]
+    for cand in frontier:
         if verify_only and not matches:
             qual_ok, offline_qual, qual_reasons = verify_smoke_replay(cand.result["weights"], profile=profile)
         else:
@@ -338,7 +391,7 @@ def run_multifidelity_pareto_sweep(
 
     summary: dict[str, Any] = {
         "rungs": rung_stats,
-        "archive_size": len(final_archive.feasible_frontier()),
+        "archive_size": len(frontier),
         "total_evaluations": sum(r["evaluated"] for r in rung_stats),
         "winner_config": asdict(winner.config) if winner is not None else None,
         "winner_hypervolume": round(compute_dominated_hypervolume(winner), 6) if winner is not None else 0.0,
@@ -365,14 +418,19 @@ def sweep_with_compiled_trainer(
     with tempfile.TemporaryDirectory(prefix="kn_v2_pareto_sweep_") as tmp:
         tmp_path = Path(tmp)
         exe = compile_fn(tmp_path)
+        write_flag = True
 
         def _eval(cfg: PredictorConfig) -> dict[str, Any]:
+            nonlocal write_flag
+            should_write = write_flag
+            write_flag = False
             return run_compiled_fn(
                 exe,
                 tmp_path,
                 profile,
-                real_train=real_train,
-                real_test=real_test,
+                real_train=real_train if should_write else None,
+                real_test=real_test if should_write else None,
+                reuse_existing_bins=not should_write,
                 synth_matches=synth_matches,
                 real_weight=real_weight,
                 epochs=cfg.epochs,

@@ -1,25 +1,23 @@
 import { execFileSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
+import { dirname, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
-import { buildImpactGraph, type ImpactGraph } from './impact-rules.ts';
+import { extractImportSpecifiers } from './check-import-boundaries.ts';
+import {
+  buildImpactGraph,
+  isMainModule,
+  takeFlagValue,
+  toPosix,
+  validateGitRef,
+  type ImpactGraph,
+} from './impact-rules.ts';
 
 const ROOT = fileURLToPath(new URL('../', import.meta.url));
+const AUTOMATED_TEST_RE = /\.test\.[mc]?[jt]s$|^tests\/training\/test_.*\.py$/;
 
-const V2_PREFIXES = [
-  'core/',
-  'shared/',
-  'web/netcode/',
-  'web/workers/',
-  'web/transport/',
-  'web/input/',
-  'web/audio/',
-  'web/play/',
-  'web/ui/',
-  'worker/',
-  'tools/training/',
-  'scripts/',
-];
+const V2_PREFIX_RE =
+  /^(?:core|shared|worker|tools\/training|scripts|web\/(?:netcode|workers|transport|input|audio|demo|play|lobby|join|landing|site|admin|streaming|ui))\//;
 
 const REVERT_SUBJECT_RE = /\b(revert|undo|back out|restore\b.*\b(prev|old|floating|original|exact))\b/i;
 
@@ -112,25 +110,15 @@ interface DiffStatusResult {
   readonly addedFiles: string[];
 }
 
-function getMetricValue(metrics: PromotionMetrics, key: string): number | undefined {
-  switch (key) {
-    case 'dstRuntimeMs':
-      return metrics.dstRuntimeMs;
-    case 'maxRollbackDepth':
-      return metrics.maxRollbackDepth;
-    case 'bandwidthSavingsPct':
-      return metrics.bandwidthSavingsPct;
-    case 'vgpCurveError':
-      return metrics.vgpCurveError;
-    case 'vgpLatencyMs':
-      return metrics.vgpLatencyMs;
-    case 'neuralRollbackReduction':
-      return metrics.neuralRollbackReduction;
-    case 'neuralAdversarialDelta':
-      return metrics.neuralAdversarialDelta;
-    default:
-      return undefined;
-  }
+function getMetricValue(m: PromotionMetrics, key: string): number | undefined {
+  if (key === 'dstRuntimeMs') return m.dstRuntimeMs;
+  if (key === 'maxRollbackDepth') return m.maxRollbackDepth;
+  if (key === 'bandwidthSavingsPct') return m.bandwidthSavingsPct;
+  if (key === 'vgpCurveError') return m.vgpCurveError;
+  if (key === 'vgpLatencyMs') return m.vgpLatencyMs;
+  if (key === 'neuralRollbackReduction') return m.neuralRollbackReduction;
+  if (key === 'neuralAdversarialDelta') return m.neuralAdversarialDelta;
+  return undefined;
 }
 
 /**
@@ -144,11 +132,16 @@ export function evaluateMonotonePromotion(
 ): PromotionResult {
   const hardFailures: string[] = [];
   const inv = candidate.hardInvariants;
-  if (inv.mismatches > 0) hardFailures.push(`determinism mismatches=${inv.mismatches}`);
-  if (inv.mutantsGreen > 0) hardFailures.push(`K4 mutants stayed green=${inv.mutantsGreen}`);
-  if (inv.governanceErrors > 0) hardFailures.push(`governance errors=${inv.governanceErrors}`);
-  if (inv.boundaryViolations > 0) hardFailures.push(`boundary violations=${inv.boundaryViolations}`);
-  if (inv.locViolations > 0) hardFailures.push(`500-LOC violations=${inv.locViolations}`);
+  if (!Number.isFinite(inv.mismatches) || inv.mismatches > 0)
+    hardFailures.push(`determinism mismatches=${inv.mismatches}`);
+  if (!Number.isFinite(inv.mutantsGreen) || inv.mutantsGreen > 0)
+    hardFailures.push(`K4 mutants stayed green=${inv.mutantsGreen}`);
+  if (!Number.isFinite(inv.governanceErrors) || inv.governanceErrors > 0)
+    hardFailures.push(`governance errors=${inv.governanceErrors}`);
+  if (!Number.isFinite(inv.boundaryViolations) || inv.boundaryViolations > 0)
+    hardFailures.push(`boundary violations=${inv.boundaryViolations}`);
+  if (!Number.isFinite(inv.locViolations) || inv.locViolations > 0)
+    hardFailures.push(`500-LOC violations=${inv.locViolations}`);
 
   const regressions: string[] = [];
   const improvements: string[] = [];
@@ -157,6 +150,19 @@ export function evaluateMonotonePromotion(
   for (const spec of tolerances) {
     const baseVal = getMetricValue(baseline.metrics, spec.key);
     const candVal = getMetricValue(candidate.metrics, spec.key);
+    if (baseVal === undefined && candVal === undefined) continue;
+    if (baseVal !== undefined && candVal === undefined) {
+      if (!options.mutantIgnoreSoftRegression) regressions.push(`${spec.key}: ${baseVal} -> <missing>`);
+      continue;
+    }
+    if (baseVal !== undefined && !Number.isFinite(baseVal)) {
+      hardFailures.push(`non-finite baseline metric ${spec.key}=${baseVal}`);
+      continue;
+    }
+    if (candVal !== undefined && !Number.isFinite(candVal)) {
+      hardFailures.push(`non-finite candidate metric ${spec.key}=${candVal}`);
+      continue;
+    }
     if (baseVal === undefined || candVal === undefined) continue;
     const gain = spec.direction * (candVal - baseVal);
     if (gain < -spec.epsilon && !options.mutantIgnoreSoftRegression) {
@@ -177,7 +183,7 @@ export function evaluateMonotonePromotion(
 }
 
 function isV2SourcePath(relPath: string): boolean {
-  return V2_PREFIXES.some((prefix) => relPath.startsWith(prefix));
+  return V2_PREFIX_RE.test(relPath);
 }
 
 function hasTestReachability(file: string, graph: ImpactGraph, allowedTests?: ReadonlySet<string>): boolean {
@@ -188,7 +194,7 @@ function hasTestReachability(file: string, graph: ImpactGraph, allowedTests?: Re
     const deps = graph.reverseEdges.get(cur);
     if (!deps) continue;
     for (const next of deps) {
-      if (next.startsWith('tests/') && (!allowedTests || allowedTests.has(next))) return true;
+      if (AUTOMATED_TEST_RE.test(next) && (!allowedTests || allowedTests.has(next))) return true;
       if (!seen.has(next)) {
         seen.add(next);
         queue.push(next);
@@ -199,24 +205,18 @@ function hasTestReachability(file: string, graph: ImpactGraph, allowedTests?: Re
 }
 
 function hasPairedRegressionTest(targetFile: string, diffFiles: readonly string[], graph?: ImpactGraph): boolean {
-  if (graph) {
-    const diffTests = new Set(diffFiles.filter((f) => f.startsWith('tests/')));
-    if (diffTests.size > 0 && hasTestReachability(targetFile, graph, diffTests)) return true;
-  }
+  const diffTests = new Set(diffFiles.filter((f) => AUTOMATED_TEST_RE.test(f)));
+  if (diffTests.size === 0) return false;
+  if (graph && hasTestReachability(targetFile, graph, diffTests)) return true;
   const baseName =
     targetFile
       .split('/')
       .pop()
       ?.replace(/\.(ts|tsx|js|mjs|c|h|py)$/, '') ?? '';
-  for (const f of diffFiles) {
-    if (!f.startsWith('tests/')) continue;
-    if (baseName.length >= 4 && f.includes(baseName)) return true;
+  for (const f of diffTests) {
+    if (baseName.length >= 6 && baseName !== 'index' && f.includes(baseName)) return true;
     if (targetFile.startsWith('web/ui/virtual-gamepad/') && f.includes('vgp')) return true;
-    if (targetFile.startsWith('web/netcode/') && (f.includes('netcode') || f.includes('ggpo') || f.includes('dst'))) {
-      return true;
-    }
-    if (targetFile.startsWith('web/transport/') && f.includes('transport')) return true;
-    if (targetFile.startsWith('web/workers/') && (f.includes('driver') || f.includes('worker'))) return true;
+    if (targetFile.startsWith('core/') && f.startsWith('tests/core/')) return true;
     if (targetFile.startsWith('tools/training/') && f.startsWith('tests/training/')) return true;
   }
   return false;
@@ -276,12 +276,17 @@ export function analyzeTabuOscillations(
   return violations;
 }
 
-function loadRecentCommits(days = 14): RecentCommitRecord[] {
-  const raw = execFileSync('git', ['log', `--since=${days} days ago`, '--format=__C__|%h|%ct|%s', '--name-only'], {
-    cwd: ROOT,
-    encoding: 'utf8',
-    maxBuffer: 16 * 1024 * 1024,
-  });
+function loadRecentCommits(days = 14, rev = 'HEAD'): RecentCommitRecord[] {
+  const safeRev = validateGitRef(rev, 'rev');
+  const raw = execFileSync(
+    'git',
+    ['log', safeRev, `--since=${days} days ago`, '--format=__C__|%h|%ct|%s', '--name-only'],
+    {
+      cwd: ROOT,
+      encoding: 'utf8',
+      maxBuffer: 16 * 1024 * 1024,
+    },
+  );
   const records: RecentCommitRecord[] = [];
   let sha = '';
   let ts = 0;
@@ -303,6 +308,38 @@ function loadRecentCommits(days = 14): RecentCommitRecord[] {
   }
   if (sha) records.push({ sha, timestampSec: ts, subject, files });
   return records;
+}
+
+function buildStagedImpactGraph(): ImpactGraph {
+  const graph = buildImpactGraph();
+  const stagedTestFiles = execFileSync('git', ['diff', '--cached', '--name-only', '--diff-filter=AM', '--', 'tests/'], {
+    cwd: ROOT,
+    encoding: 'utf8',
+  })
+    .split('\n')
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0 && /\.[mc]?[jt]s$/.test(s));
+  // Drop working-tree outgoing edges from modified test files and re-derive strictly from staged blobs.
+  const modifiedSet = new Set(stagedTestFiles);
+  for (const [, deps] of graph.reverseEdges) {
+    for (const f of modifiedSet) deps.delete(f);
+  }
+  for (const rel of stagedTestFiles) {
+    const blob = execFileSync('git', ['show', `:${rel}`], { cwd: ROOT, encoding: 'utf8' });
+    for (const spec of extractImportSpecifiers(blob)) {
+      if (!spec.startsWith('./') && !spec.startsWith('../')) continue;
+      const base = toPosix(relative(ROOT, resolve(ROOT, dirname(rel), spec)));
+      const cands = [base, `${base}.ts`, `${base}.mts`, `${base}.js`, `${base}.mjs`, `${base}/index.ts`];
+      const dep = cands.find((c) => existsSync(resolve(ROOT, c))) ?? base;
+      let set = graph.reverseEdges.get(dep);
+      if (!set) {
+        set = new Set<string>();
+        graph.reverseEdges.set(dep, set);
+      }
+      set.add(rel);
+    }
+  }
+  return graph;
 }
 
 /**
@@ -331,7 +368,9 @@ export function findUntestedNewV2Modules(
 }
 
 function loadDiffStatus(base: string, staged: boolean): DiffStatusResult {
-  const args = staged ? ['diff', '--cached', '--name-status'] : ['diff', '--name-status', `${base}...HEAD`];
+  const args = staged
+    ? ['diff', '--cached', '--name-status', '--']
+    : ['diff', '--name-status', `${validateGitRef(base, '--base')}...HEAD`, '--'];
   const raw = execFileSync('git', args, { cwd: ROOT, encoding: 'utf8' });
   const allFiles: string[] = [];
   const addedFiles: string[] = [];
@@ -340,7 +379,16 @@ function loadDiffStatus(base: string, staged: boolean): DiffStatusResult {
     if (!trimmed) continue;
     const parts = trimmed.split('\t');
     const code = parts[0] ?? '';
-    const filePath = code.startsWith('R') ? (parts[2] ?? parts[1] ?? '') : (parts[1] ?? '');
+    if (code === 'D') continue;
+    if (code.startsWith('R') || code.startsWith('C')) {
+      if (code.startsWith('R') && parts[1]) allFiles.push(parts[1]);
+      if (parts[2]) {
+        allFiles.push(parts[2]);
+        addedFiles.push(parts[2]);
+      }
+      continue;
+    }
+    const filePath = parts[1] ?? '';
     if (!filePath) continue;
     allFiles.push(filePath);
     if (code === 'A') addedFiles.push(filePath);
@@ -371,25 +419,41 @@ function parseCli(argv: readonly string[]): void {
   let base = 'origin/main';
   let staged = false;
   let overrideReason = '';
+  let orphanOverrideReason = '';
   let metricsBasePath = '';
   let metricsCandPath = '';
   let jsonMode = false;
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i]!;
-    if (arg === '--base' && argv[i + 1]) base = argv[++i]!;
-    else if (arg === '--staged') staged = true;
-    else if (arg === '--allow-tabu-override' && argv[i + 1]) overrideReason = argv[++i]!;
-    else if (arg === '--metrics-baseline' && argv[i + 1]) metricsBasePath = argv[++i]!;
-    else if (arg === '--metrics-candidate' && argv[i + 1]) metricsCandPath = argv[++i]!;
-    else if (arg === '--json') jsonMode = true;
+    if (arg === '--base') {
+      base = validateGitRef(takeFlagValue(argv, i, arg), arg);
+      i += 1;
+    } else if (arg === '--staged') staged = true;
+    else if (arg === '--allow-tabu-override') {
+      overrideReason = takeFlagValue(argv, i, arg);
+      i += 1;
+    } else if (arg === '--allow-orphan-override') {
+      orphanOverrideReason = takeFlagValue(argv, i, arg);
+      i += 1;
+    } else if (arg === '--metrics-baseline') {
+      metricsBasePath = takeFlagValue(argv, i, arg);
+      i += 1;
+    } else if (arg === '--metrics-candidate') {
+      metricsCandPath = takeFlagValue(argv, i, arg);
+      i += 1;
+    } else if (arg === '--json') jsonMode = true;
+  }
+
+  if (Boolean(metricsBasePath) !== Boolean(metricsCandPath)) {
+    throw new Error('Both --metrics-baseline and --metrics-candidate must be provided together');
   }
 
   const { allFiles, addedFiles } = loadDiffStatus(base, staged);
-  const recentCommits = loadRecentCommits(14);
-  const graph = buildImpactGraph();
+  const recentCommits = loadRecentCommits(14, staged ? 'HEAD' : base);
+  const graph = staged ? buildStagedImpactGraph() : buildImpactGraph();
   const tabuViolations = analyzeTabuOscillations(allFiles, recentCommits, { overrideReason, graph });
-  const orphanViolations = findUntestedNewV2Modules(addedFiles, graph, { overrideReason });
+  const orphanViolations = findUntestedNewV2Modules(addedFiles, graph, { overrideReason: orphanOverrideReason });
   let promotion: PromotionResult | null = null;
   if (metricsBasePath && metricsCandPath) {
     const baseSnap = SnapshotSchema.parse(JSON.parse(readFileSync(metricsBasePath, 'utf8')));
@@ -415,6 +479,6 @@ function parseCli(argv: readonly string[]): void {
   if (!passed) process.exitCode = 1;
 }
 
-if (import.meta.main && process.argv[1] === fileURLToPath(import.meta.url)) {
+if (isMainModule(import.meta)) {
   parseCli(process.argv.slice(2));
 }

@@ -1,10 +1,36 @@
-import { existsSync, readFileSync } from 'node:fs';
-import { dirname, normalize, relative, resolve } from 'node:path';
+import { existsSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
+import { dirname, join, normalize, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
 import { extractImportSpecifiers, walkSourceFiles } from './check-import-boundaries.ts';
 
 export const ROOT = fileURLToPath(new URL('../', import.meta.url));
+const SAFE_GIT_REF_RE = /^[A-Za-z0-9_./~^@-]+$/;
+
+export function isMainModule(meta: ImportMeta): boolean {
+  if (typeof meta.main === 'boolean') return meta.main;
+  if (!process.argv[1]) return false;
+  try {
+    return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(meta.url));
+  } catch {
+    return false;
+  }
+}
+
+export function validateGitRef(value: string, label: string): string {
+  if (!value || value.startsWith('-') || !SAFE_GIT_REF_RE.test(value)) {
+    throw new Error(`Invalid git ref for ${label}: ${value}`);
+  }
+  return value;
+}
+
+export function takeFlagValue(argv: readonly string[], idx: number, flag: string): string {
+  const val = argv[idx + 1];
+  if (val === undefined || val.length === 0 || val.startsWith('--')) {
+    throw new Error(`Missing value for ${flag}`);
+  }
+  return val;
+}
 
 export const V2_SCAN_DIRS = [
   'shared',
@@ -39,7 +65,7 @@ export const WILDCARD_PATTERNS = [
   /^\.oxfmtrc\.json$/,
   /^\.github\/workflows\//,
   /^governance\//,
-  /^scripts\/(?!(?:select-impacted-suites|impact-rules)\.ts$).+\.(?:ts|mjs|js|py)$/,
+  /^scripts\/.+\.(?:ts|mjs|js|py)$/,
 ];
 
 export const V1_BROWSER_PATTERNS = [
@@ -52,9 +78,19 @@ export const V1_BROWSER_PATTERNS = [
   /^scripts\/browser_shard\.py$/,
   /^scripts\/pytest_browser_shard\.py$/,
   /^scripts\/build-web\.mjs$/,
-  /^tests\/test_[^/]+\.py$/,
-  /^tests\/conftest\.py$/,
+  /^tests\/[^/]+\.py$/,
   /^tests\/(?!v2-)[^/]+\.test\.mjs$/,
+  /^\.github\/workflows\/browser\.yml$/,
+];
+
+export const V2_BROWSER_PATTERNS = [
+  /^shared\//,
+  /^worker\//,
+  /^web\/(?:netcode|transport|workers|audio|input|demo|play|lobby|join|landing|site|admin|streaming|ui)\//,
+  /^web\/static\/neural_predictor_model\.json$/,
+  /^scripts\/build-web\.mjs$/,
+  /^tests\/v2-[^/]+\.test\.mjs$/,
+  /^tests\/helpers\/v2-/,
   /^\.github\/workflows\/browser\.yml$/,
 ];
 
@@ -75,6 +111,8 @@ export const V2_MAC_ROM_PATTERNS = [
   /^web\/static\/netplay-/,
 ];
 
+export const V2_TEST_PATTERNS = [/^tests\/(?:ts|worker|dst|core|browser|integration)\//];
+
 export const KNOWN_SAFE_NON_CODE_PATTERNS = [
   /^docs\//,
   /^README\.md$/,
@@ -87,24 +125,16 @@ export const KNOWN_SAFE_NON_CODE_PATTERNS = [
   /^deploy\/openorange\//,
   /^deploy\/vps\//,
   /^deploy\/render\//,
-  /^worker\/migrations\//,
-  /^web\/(?:play|lobby|join|landing|site|admin|demo|streaming|ui)\/.*\.(?:css|html|svg|png)$/,
   /^tools\/training\//,
   /^tests\/training\//,
-  /^tests\/v2-[^/]+\.test\.mjs$/,
-  /^tests\/ts\/fixtures\//,
-  /^tests\/helpers\/v2-/,
-  /^tests\/integration\//,
-  /^tests\/core\//,
-  /^tests\/v2-metrics-baseline\.json$/,
 ];
 
-interface BridgeRule {
+export interface BridgeRule {
   readonly sourcePattern: RegExp;
   readonly targets: readonly string[];
 }
 
-const BRIDGE_RULES: readonly BridgeRule[] = [
+export const BRIDGE_RULES: readonly BridgeRule[] = [
   {
     sourcePattern: /^web\/workers\/worker-protocol\.ts$/,
     targets: ['web/workers/wasm-core-worker.ts', 'web/play/core-host.ts', 'web/workers/engine-driver.ts'],
@@ -125,10 +155,50 @@ const BRIDGE_RULES: readonly BridgeRule[] = [
     sourcePattern: /^core\//,
     targets: ['tests/core/core-abi-and-harnesses.test.mjs', 'tests/dst/netcode-dst.test.ts'],
   },
+  {
+    sourcePattern: /^tests\/core\//,
+    targets: ['tests/core/core-abi-and-harnesses.test.mjs'],
+  },
   { sourcePattern: /^shared\/protocol\//, targets: ['tests/dst/netcode-dst.test.ts'] },
   { sourcePattern: /^shared\/constants\.ts$/, targets: ['tests/dst/netcode-dst.test.ts'] },
-  { sourcePattern: /^tools\/training\//, targets: ['tests/training/test_neural_predictor.py'] },
+  {
+    sourcePattern: /^worker\/migrations\//,
+    targets: ['tests/worker/room-do.test.ts', 'tests/worker/lobby-do.test.ts'],
+  },
+  {
+    sourcePattern: /^tests\/v2-metrics-baseline\.json$/,
+    targets: ['tests/ts/v2-agentic-promotion.test.ts'],
+  },
+  {
+    sourcePattern: /^tools\/training\//,
+    targets: ['tests/training/test_neural_predictor.py', 'tests/training/test_pareto_sweep.py'],
+  },
+  {
+    sourcePattern: /^web\/play\/play-v2\.html$/,
+    targets: ['tests/ts/v2-play-parity-manifest.test.ts'],
+  },
+  {
+    sourcePattern: /^tests\/ts\/fixtures\//,
+    targets: ['tests/ts/v2-play-parity-manifest.test.ts'],
+  },
+  {
+    sourcePattern: /^(?:web\/play\/play-v2\.css|web\/ui\/virtual-gamepad\/.*\.css)$/,
+    targets: ['tests/ts/v2-vgp-design.test.ts'],
+  },
+  {
+    sourcePattern: /^core\/verify-wasm-exports\.mjs$/,
+    targets: ['tests/ts/v2-core-verify-exports.test.ts'],
+  },
 ];
+
+export function discoverPyTrainingTests(rootDir: string = ROOT): string[] {
+  const dir = resolve(rootDir, 'tests/training');
+  if (!existsSync(dir)) return [];
+  return readdirSync(dir)
+    .filter((name) => name.startsWith('test_') && name.endsWith('.py'))
+    .sort()
+    .map((name) => `tests/training/${name}`);
+}
 
 export interface ImpactGraph {
   readonly reverseEdges: Map<string, Set<string>>;
@@ -188,7 +258,7 @@ function loadDesignMatrixEdges(rootDir: string, reverseEdges: Map<string, Set<st
   }
 }
 
-function loadEsbuildMetafileEdges(metafilePath: string, reverseEdges: Map<string, Set<string>>): void {
+export function loadEsbuildMetafileEdges(metafilePath: string, reverseEdges: Map<string, Set<string>>): void {
   if (!existsSync(metafilePath)) return;
   const parsed = MetafileSubsetSchema.parse(JSON.parse(readFileSync(metafilePath, 'utf8')));
   if (!parsed.inputs) return;
@@ -227,19 +297,41 @@ export function buildImpactGraph(options: SelectImpactedOptions = {}): ImpactGra
     }
   }
 
+  // Also scan root-level V2 Playwright suites (tests/v2-*.test.mjs) and their helpers.
+  const testsRoot = resolve(rootDir, 'tests');
+  if (existsSync(testsRoot)) {
+    for (const entry of readdirSync(testsRoot, { withFileTypes: true })) {
+      if (!entry.isFile() || !/^v2-.+\.test\.mjs$/.test(entry.name)) continue;
+      const abs = join(testsRoot, entry.name);
+      const rel = `tests/${entry.name}`;
+      knownFiles.add(rel);
+      const source = readFileSync(abs, 'utf8');
+      for (const spec of extractImportSpecifiers(source)) {
+        const resolved = resolveRelativeImport(rel, spec, rootDir);
+        if (resolved) addReverseEdge(reverseEdges, resolved, rel);
+      }
+    }
+  }
+  const helpersRoot = resolve(rootDir, 'tests/helpers');
+  if (existsSync(helpersRoot)) {
+    for (const abs of walkSourceFiles(helpersRoot)) {
+      const rel = toPosix(relative(rootDir, abs));
+      if (!rel.startsWith('tests/helpers/v2-')) continue;
+      knownFiles.add(rel);
+      const source = readFileSync(abs, 'utf8');
+      for (const spec of extractImportSpecifiers(source)) {
+        const resolved = resolveRelativeImport(rel, spec, rootDir);
+        if (resolved) addReverseEdge(reverseEdges, resolved, rel);
+      }
+    }
+  }
+
   if (options.metafilePath) loadEsbuildMetafileEdges(options.metafilePath, reverseEdges);
   if (!options.mutantDropBridgeEdges) {
     for (const file of knownFiles) {
       for (const rule of BRIDGE_RULES) {
         if (rule.sourcePattern.test(file)) {
           for (const target of rule.targets) addReverseEdge(reverseEdges, file, target);
-        }
-      }
-    }
-    for (const rule of BRIDGE_RULES) {
-      if (rule.sourcePattern.test('web/static/neural_predictor_model.json')) {
-        for (const target of rule.targets) {
-          addReverseEdge(reverseEdges, 'web/static/neural_predictor_model.json', target);
         }
       }
     }

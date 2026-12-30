@@ -22,6 +22,7 @@ export type DirectFallbackTrigger =
   | 'sfu-only-preferred'
   | 'policy-not-2p'
   | 'direct-probe-timeout'
+  | 'direct-rtt-degraded'
   | 'sfu-lost';
 export type PeerTerminalReason = 'sfu-attach-timeout' | 'retry-exhausted' | 'reconnect-deadline';
 export type SignalRejectionReason =
@@ -80,11 +81,12 @@ export type PeerConnectionEvent =
         | 'SFU_OPENED'
         | 'SFU_LOST'
         | 'RETRY_ATTEMPT'
-        | 'START_DIRECT_PROBE'
         | 'NETWORK_CHANGED'
+        | 'DIRECT_RTT_DEGRADED'
         | 'TICK';
       readonly nowMs: number;
     }
+  | { readonly type: 'START_DIRECT_PROBE'; readonly nowMs: number; readonly probeGeneration?: number | undefined }
   | { readonly type: 'POLICY_UPDATED'; readonly policy: PeerPolicy }
   | {
       readonly type: 'SESSION_RESET';
@@ -232,8 +234,14 @@ export function transitionPeerConnection(state: PeerConnectionState, event: Peer
       if (!isDirectPolicyEligible(state.policy))
         return { ...state, lastFallbackTrigger: policyFallbackTrigger(state.policy) };
       return enterWait(state, 'direct-probing', event.nowMs + DIRECT_CONNECT_DEADLINE_MS, {
-        probeGeneration: state.probeGeneration + 1,
+        probeGeneration:
+          event.probeGeneration !== undefined && event.probeGeneration > state.probeGeneration
+            ? event.probeGeneration
+            : state.probeGeneration + 1,
+        lastFallbackTrigger: null,
       });
+    case 'DIRECT_RTT_DEGRADED':
+      return isDirectPhase(state.phase) ? fallbackToSfu(state, 'direct-rtt-degraded') : state;
     case 'NETWORK_CHANGED':
       return isDirectPhase(state.phase) ? fallbackToSfu(state, 'network-change') : state;
     case 'POLICY_UPDATED':

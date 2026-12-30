@@ -3,6 +3,7 @@ import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { analyze, finalEntries, MatrixSchema, pairKey, type Entry, type Matrix } from './check-design-matrix.ts';
 import { GatesLedgerSchema } from './governance-schemas.ts';
+import { isMainModule } from './impact-rules.ts';
 
 const ROOT = fileURLToPath(new URL('../', import.meta.url));
 const V1_LEGACY_PREFIXES = ['server/', 'web/static/', 'web/src/', 'build/'];
@@ -64,8 +65,9 @@ interface SccMfasSolution {
 }
 
 /**
- * Exact Weighted Minimum Feedback Arc Set via branch-and-bound over node ordering
- * restricted to an SCC (for N <= 14, finds the globally optimal feedback arc set in milliseconds).
+ * Exact Weighted Minimum Feedback Arc Set via Held-Karp bitmask DP restricted to an SCC
+ * (O(n * 2^n): globally optimal with zero truncation for all SCCs up to N <= 18;
+ * falls back to Eades-Lin-Smyth greedy heuristic with warning for N > 18).
  * Given an ordering pos[], every backward edge (pos[u] > pos[v]) is a feedback arc.
  */
 function solveExactSccMfas(nodes: readonly string[], edges: readonly WeightedEdge[]): SccMfasSolution {
@@ -84,93 +86,78 @@ function solveExactSccMfas(nodes: readonly string[], edges: readonly WeightedEdg
     }
   }
 
-  // Greedy seed order (Eades-Lin-Smyth heuristic: sinks last, sources first, max out-in diff)
-  const remaining = new Set<number>();
-  for (let i = 0; i < n; i += 1) remaining.add(i);
-  const leftOrder: number[] = [];
-  const rightOrder: number[] = [];
-  while (remaining.size > 0) {
-    let bestNode = -1;
-    let bestScore = Number.NEGATIVE_INFINITY;
-    for (const u of remaining) {
-      let outW = 0;
-      let inW = 0;
-      for (const v of remaining) {
-        if (u === v) continue;
-        outW += adjWeight[u * n + v] ?? 0;
-        inW += adjWeight[v * n + u] ?? 0;
-      }
-      if (outW === 0) {
-        rightOrder.push(u);
-        bestNode = u;
-        break;
-      }
-      if (inW === 0) {
-        leftOrder.push(u);
-        bestNode = u;
-        break;
-      }
-      if (outW - inW > bestScore) {
-        bestScore = outW - inW;
-        bestNode = u;
+  let bestOrder: number[];
+  if (n <= 18) {
+    const totalMasks = 1 << n;
+    const dp = new Float64Array(totalMasks).fill(Number.POSITIVE_INFINITY);
+    const parent = new Int8Array(totalMasks).fill(-1);
+    dp[0] = 0;
+
+    for (let mask = 0; mask < totalMasks; mask += 1) {
+      const baseCost = dp[mask]!;
+      if (!Number.isFinite(baseCost)) continue;
+      for (let u = 0; u < n; u += 1) {
+        const bit = 1 << u;
+        if (mask & bit) continue;
+        // Placing u after all nodes in `mask` turns edges u -> v (v in mask) into backward arcs.
+        let addCost = 0;
+        const row = u * n;
+        for (let v = 0; v < n; v += 1) {
+          if (mask & (1 << v)) addCost += adjWeight[row + v] ?? 0;
+        }
+        const nextMask = mask | bit;
+        const candCost = baseCost + addCost;
+        if (candCost < dp[nextMask]!) {
+          dp[nextMask] = candCost;
+          parent[nextMask] = u;
+        }
       }
     }
-    remaining.delete(bestNode);
-    if (!leftOrder.includes(bestNode) && !rightOrder.includes(bestNode)) leftOrder.push(bestNode);
+
+    bestOrder = new Array<number>(n);
+    let cur = totalMasks - 1;
+    for (let i = n - 1; i >= 0; i -= 1) {
+      const u = parent[cur]!;
+      bestOrder[i] = u;
+      cur ^= 1 << u;
+    }
+  } else {
+    console.warn(`MFAS: SCC size ${n} > 18; using greedy Eades-Lin-Smyth heuristic (not guaranteed globally optimal).`);
+    const remaining = new Set<number>();
+    for (let i = 0; i < n; i += 1) remaining.add(i);
+    const leftOrder: number[] = [];
+    const rightOrder: number[] = [];
+    while (remaining.size > 0) {
+      let bestNode = -1;
+      let bestScore = Number.NEGATIVE_INFINITY;
+      for (const u of remaining) {
+        let outW = 0;
+        let inW = 0;
+        for (const v of remaining) {
+          if (u === v) continue;
+          outW += adjWeight[u * n + v] ?? 0;
+          inW += adjWeight[v * n + u] ?? 0;
+        }
+        if (outW === 0) {
+          rightOrder.push(u);
+          bestNode = u;
+          break;
+        }
+        if (inW === 0) {
+          leftOrder.push(u);
+          bestNode = u;
+          break;
+        }
+        if (outW - inW > bestScore) {
+          bestScore = outW - inW;
+          bestNode = u;
+        }
+      }
+      remaining.delete(bestNode);
+      if (!leftOrder.includes(bestNode) && !rightOrder.includes(bestNode)) leftOrder.push(bestNode);
+    }
+    bestOrder = [...leftOrder, ...rightOrder.reverse()];
   }
-  const seedOrder = [...leftOrder, ...rightOrder.reverse()];
-
-  const computeCost = (ord: readonly number[]): number => {
-    let cost = 0;
-    for (let i = 0; i < ord.length; i += 1) {
-      for (let j = 0; j < i; j += 1) {
-        cost += adjWeight[ord[i]! * n + ord[j]!] ?? 0;
-      }
-    }
-    return cost;
-  };
-
-  let bestWeight = computeCost(seedOrder);
-  let bestOrder = [...seedOrder];
-
-  // Exact branch-and-bound with 2-cycle & greedy lower bound, bounded to stay instant.
-  const used = new Uint8Array(n);
-  const curOrder: number[] = [];
-  let expanded = 0;
-  const maxExpansions = 250_000;
-
-  const search = (curCost: number): void => {
-    if (curCost >= bestWeight) return;
-    if (curOrder.length === n) {
-      bestWeight = curCost;
-      bestOrder = [...curOrder];
-      return;
-    }
-    if (expanded >= maxExpansions) return;
-    expanded += 1;
-
-    // Order candidates by minimum immediate backward cost to prune tightly
-    const candidates: Array<{ node: number; addCost: number }> = [];
-    for (let v = 0; v < n; v += 1) {
-      if (used[v]) continue;
-      let addCost = 0;
-      for (const prev of curOrder) {
-        addCost += adjWeight[v * n + prev] ?? 0;
-      }
-      if (curCost + addCost < bestWeight) candidates.push({ node: v, addCost });
-    }
-    candidates.sort((a, b) => a.addCost - b.addCost || a.node - b.node);
-    for (const c of candidates) {
-      used[c.node] = 1;
-      curOrder.push(c.node);
-      search(curCost + c.addCost);
-      curOrder.pop();
-      used[c.node] = 0;
-    }
-  };
-
-  // Start from greedy upper bound; refine via exact branch-and-bound when SCC is small
-  if (n <= 12) search(0);
 
   const pos = new Map<string, number>();
   const finalNames = bestOrder.map((idx) => nodes[idx]!);
@@ -285,6 +272,6 @@ function main(argv: readonly string[]): void {
   }
 }
 
-if (import.meta.main && process.argv[1] === fileURLToPath(import.meta.url)) {
+if (isMainModule(import.meta)) {
   main(process.argv.slice(2));
 }

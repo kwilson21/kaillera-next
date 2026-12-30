@@ -51,26 +51,40 @@ function encodeKeysWithoutRange(keys: readonly string[], dropStart: number, drop
  *
  * Neither optimization assumes oracle monotonicity; every returned trace is verified failing.
  */
-export function minimizeFailingTrace<T>(
+function encodeBlockKey<T>(block: readonly T[], keyOf: (item: T) => string): string {
+  let out = '';
+  for (const item of block) {
+    const k = keyOf(item);
+    out += `${k.length}:${k}`;
+  }
+  return out;
+}
+
+function validateMaxOracleCalls(value: number): number {
+  if (value !== Number.POSITIVE_INFINITY && (!Number.isInteger(value) || value < 1)) {
+    throw new RangeError('maxOracleCalls must be a positive integer or Infinity');
+  }
+  return value;
+}
+
+function minimizeFailingTraceCore<T>(
   trace: readonly T[],
   isFailure: (candidate: readonly T[]) => boolean,
   keyOf: (item: T) => string,
-  options: MinimizeTraceOptions = {},
+  options: MinimizeTraceOptions,
+  skipInitialCheck: boolean,
 ): MinimizeTraceResult<T> {
   const skipEqualChunks = options.skipEqualChunks ?? true;
   const cacheTestedTraces = options.cacheTestedTraces ?? true;
-  const maxOracleCalls = options.maxOracleCalls ?? 5000;
-  if (maxOracleCalls !== Number.POSITIVE_INFINITY && (!Number.isInteger(maxOracleCalls) || maxOracleCalls < 1)) {
-    throw new RangeError('maxOracleCalls must be a positive integer or Infinity');
-  }
+  const maxOracleCalls = validateMaxOracleCalls(options.maxOracleCalls ?? 5000);
 
-  if (!isFailure(trace)) {
+  if (!skipInitialCheck && !isFailure(trace)) {
     throw new Error('minimizeFailingTrace requires an initially failing trace');
   }
 
   let current = [...trace];
   let currentKeys = current.map(keyOf);
-  let oracleCalls = 1;
+  let oracleCalls = skipInitialCheck ? 0 : 1;
   let skippedEqualChunks = 0;
   let skippedCachedTraces = 0;
   let hitCallCap = false;
@@ -159,6 +173,15 @@ export function minimizeFailingTrace<T>(
   };
 }
 
+export function minimizeFailingTrace<T>(
+  trace: readonly T[],
+  isFailure: (candidate: readonly T[]) => boolean,
+  keyOf: (item: T) => string,
+  options: MinimizeTraceOptions = {},
+): MinimizeTraceResult<T> {
+  return minimizeFailingTraceCore(trace, isFailure, keyOf, options, false);
+}
+
 export interface HierarchicalMinimizeResult<T> extends MinimizeTraceResult<T> {
   readonly coarseLength: number;
   readonly coarseOracleCalls: number;
@@ -176,7 +199,7 @@ export function minimizeHierarchicalTrace<T>(
   groupKeyOf: (item: T) => string,
   options: MinimizeTraceOptions = {},
 ): HierarchicalMinimizeResult<T> {
-  const maxOracleCalls = options.maxOracleCalls ?? 5000;
+  const maxOracleCalls = validateMaxOracleCalls(options.maxOracleCalls ?? 5000);
   if (!isFailure(trace)) {
     throw new Error('minimizeHierarchicalTrace requires an initially failing trace');
   }
@@ -202,45 +225,81 @@ export function minimizeHierarchicalTrace<T>(
     return out;
   };
 
+  let callsUsed = 1;
   let coarseOracleCalls = 0;
+  let coarseSkippedEqual = 0;
+  let coarseSkippedCached = 0;
+  let coarseHitCap = false;
   let coarseBlocks: T[][] = blocks;
-  if (blocks.length >= 2) {
-    const coarseRes = minimizeFailingTrace(
+
+  if (blocks.length >= 2 && (maxOracleCalls === Number.POSITIVE_INFINITY || maxOracleCalls - callsUsed > 0)) {
+    const coarseBudget =
+      maxOracleCalls === Number.POSITIVE_INFINITY ? Number.POSITIVE_INFINITY : maxOracleCalls - callsUsed;
+    const coarseRes = minimizeFailingTraceCore(
       blocks,
       (candBlocks) => {
         const flat = flatten(candBlocks);
         return flat.length > 0 && isFailure(flat);
       },
-      (block) => block.map(keyOf).join(','),
-      options,
+      (block) => encodeBlockKey(block, keyOf),
+      { ...options, maxOracleCalls: coarseBudget },
+      true,
     );
     coarseBlocks = coarseRes.minimized;
     coarseOracleCalls = coarseRes.oracleCalls;
+    coarseSkippedEqual = coarseRes.skippedEqualChunks;
+    coarseSkippedCached = coarseRes.skippedCachedTraces;
+    coarseHitCap = coarseRes.hitCallCap;
+    callsUsed += coarseRes.oracleCalls;
   }
 
   const coarseTrace = flatten(coarseBlocks);
   const remainingBudget =
-    maxOracleCalls === Number.POSITIVE_INFINITY
-      ? Number.POSITIVE_INFINITY
-      : Math.max(1, maxOracleCalls - coarseOracleCalls);
-  const fineRes = minimizeFailingTrace(coarseTrace, isFailure, keyOf, {
-    ...options,
-    maxOracleCalls: remainingBudget,
-  });
+    maxOracleCalls === Number.POSITIVE_INFINITY ? Number.POSITIVE_INFINITY : maxOracleCalls - callsUsed;
+
+  if (remainingBudget <= 0 || coarseTrace.length < 2) {
+    return {
+      minimized: coarseTrace,
+      originalLength: trace.length,
+      coarseLength: coarseTrace.length,
+      coarseOracleCalls,
+      oracleCalls: callsUsed,
+      skippedEqualChunks: coarseSkippedEqual,
+      skippedCachedTraces: coarseSkippedCached,
+      hitCallCap: coarseHitCap || (remainingBudget <= 0 && coarseTrace.length >= 2),
+    };
+  }
+
+  const fineRes = minimizeFailingTraceCore(
+    coarseTrace,
+    isFailure,
+    keyOf,
+    { ...options, maxOracleCalls: remainingBudget },
+    true,
+  );
 
   return {
     minimized: fineRes.minimized,
     originalLength: trace.length,
     coarseLength: coarseTrace.length,
     coarseOracleCalls,
-    oracleCalls: coarseOracleCalls + fineRes.oracleCalls,
-    skippedEqualChunks: fineRes.skippedEqualChunks,
-    skippedCachedTraces: fineRes.skippedCachedTraces,
-    hitCallCap: fineRes.hitCallCap,
+    oracleCalls: callsUsed + fineRes.oracleCalls,
+    skippedEqualChunks: coarseSkippedEqual + fineRes.skippedEqualChunks,
+    skippedCachedTraces: coarseSkippedCached + fineRes.skippedCachedTraces,
+    hitCallCap: coarseHitCap || fineRes.hitCallCap,
   };
 }
 
-export interface CorpusFailureEntry {
+export interface CorpusGenomeMetadata {
+  readonly playerCount?: 2 | 3 | 4 | undefined;
+  readonly delay?: number | undefined;
+  readonly lossRate?: number | undefined;
+  readonly jitterFrames?: number | undefined;
+  readonly baseLatencyFrames?: number | undefined;
+  readonly directedProfile?: 'uniform' | 'micro_nudge' | 'burst_jitter' | undefined;
+}
+
+export interface CorpusFailureEntry extends CorpusGenomeMetadata {
   readonly seed: number;
   readonly scenario: string;
   readonly note: string;
@@ -252,11 +311,19 @@ export function formatCorpusEntry(
   scenario: string,
   reason: string,
   minimizedLength: number,
+  genome: CorpusGenomeMetadata = {},
 ): CorpusFailureEntry {
   const cleanReason = reason.replace(/\s+/g, ' ').trim().slice(0, 120);
-  return {
+  const entry: CorpusFailureEntry = {
     seed,
     scenario,
     note: `Minimized witness (${minimizedLength} steps): ${cleanReason}`,
+    ...(genome.playerCount !== undefined ? { playerCount: genome.playerCount } : {}),
+    ...(genome.delay !== undefined ? { delay: genome.delay } : {}),
+    ...(genome.lossRate !== undefined ? { lossRate: genome.lossRate } : {}),
+    ...(genome.jitterFrames !== undefined ? { jitterFrames: genome.jitterFrames } : {}),
+    ...(genome.baseLatencyFrames !== undefined ? { baseLatencyFrames: genome.baseLatencyFrames } : {}),
+    ...(genome.directedProfile !== undefined ? { directedProfile: genome.directedProfile } : {}),
   };
+  return entry;
 }

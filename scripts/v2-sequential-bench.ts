@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
+import { isMainModule, takeFlagValue } from './impact-rules.ts';
 
 export type MetricDirection = 1 | -1; // +1 = higher is worse, -1 = lower is worse
 
@@ -91,9 +91,51 @@ export function evaluatePairedMsprt(
   const alpha = options.alpha ?? 0.05;
   const metricCount = Math.max(1, Math.trunc(options.metricCount ?? 1));
   const minSamples = Math.max(2, Math.trunc(options.minSamples ?? 2));
+  if (!Number.isFinite(alpha) || alpha <= 0 || alpha >= 1) {
+    return {
+      metric: spec.metric,
+      decision: 'invalid',
+      samples: pairs.length,
+      meanDelta: 0,
+      margin: spec.absFloor,
+      lowerBound: 0,
+      upperBound: 0,
+      halfWidth: 0,
+      adjustedAlpha: 0,
+      reason: `Invalid alpha=${alpha}; must be finite in (0, 1)`,
+    };
+  }
+  if (options.tau !== undefined && (!Number.isFinite(options.tau) || options.tau <= 0)) {
+    return {
+      metric: spec.metric,
+      decision: 'invalid',
+      samples: pairs.length,
+      meanDelta: 0,
+      margin: spec.absFloor,
+      lowerBound: 0,
+      upperBound: 0,
+      halfWidth: 0,
+      adjustedAlpha: alpha / metricCount,
+      reason: `Invalid tau=${options.tau}; must be positive and finite`,
+    };
+  }
   const adjustedAlpha = options.mutantSkipMultipleTestingAdjustment ? alpha : alpha / metricCount;
 
   for (const p of pairs) {
+    if (!Number.isFinite(p.baselineValue) || !Number.isFinite(p.candidateValue)) {
+      return {
+        metric: spec.metric,
+        decision: 'invalid',
+        samples: pairs.length,
+        meanDelta: 0,
+        margin: spec.absFloor,
+        lowerBound: 0,
+        upperBound: 0,
+        halfWidth: 0,
+        adjustedAlpha,
+        reason: `Non-finite metric value on seed ${p.seed}`,
+      };
+    }
     if (p.failedRollbacks !== 0 || p.resyncs !== 0 || p.hashMismatches !== 0) {
       return {
         metric: spec.metric,
@@ -142,18 +184,32 @@ export function evaluatePairedMsprt(
 
   const lowerDeltas: number[] = [];
   const upperDeltas: number[] = [];
+  const lowerSlacks: number[] = [];
+  const upperSlacks: number[] = [];
   let sumMargin = 0;
+  let sumIntervalVarBound = 0;
   for (const p of pairs) {
-    sumMargin += Math.max(spec.absFloor, spec.relFraction * Math.abs(p.baselineValue));
     if (options.isOverflowGapMetric && spec.direction === 1) {
       const [bMin, bMax] = overflowGapInterval(p.baselineValue);
       const [cMin, cMax] = overflowGapInterval(p.candidateValue);
-      lowerDeltas.push(cMin - bMax);
-      upperDeltas.push(cMax - bMin);
+      const m = Math.max(spec.absFloor, spec.relFraction * Math.abs(bMin));
+      const dLo = cMin - bMax;
+      const dHi = cMax - bMin;
+      sumMargin += m;
+      lowerDeltas.push(dLo);
+      upperDeltas.push(dHi);
+      lowerSlacks.push(dLo - m);
+      upperSlacks.push(dHi - m);
+      const width = Math.max(0, dHi - dLo);
+      sumIntervalVarBound += (width * width) / 4;
     } else {
+      const m = Math.max(spec.absFloor, spec.relFraction * Math.abs(p.baselineValue));
       const d = spec.direction * (p.candidateValue - p.baselineValue);
+      sumMargin += m;
       lowerDeltas.push(d);
       upperDeltas.push(d);
+      lowerSlacks.push(d - m);
+      upperSlacks.push(d - m);
     }
   }
 
@@ -161,6 +217,8 @@ export function evaluatePairedMsprt(
   const meanLo = lowerDeltas.reduce((acc, v) => acc + v, 0) / n;
   const meanHi = upperDeltas.reduce((acc, v) => acc + v, 0) / n;
   const meanDelta = 0.5 * (meanLo + meanHi);
+  const meanSlackLo = lowerSlacks.reduce((acc, v) => acc + v, 0) / n;
+  const meanSlackHi = upperSlacks.reduce((acc, v) => acc + v, 0) / n;
 
   if (n < minSamples) {
     return {
@@ -177,26 +235,28 @@ export function evaluatePairedMsprt(
     };
   }
 
-  const variance = Math.max(sampleVariance(lowerDeltas, meanLo), sampleVariance(upperDeltas, meanHi));
+  const empVar = Math.max(sampleVariance(lowerSlacks, meanSlackLo), sampleVariance(upperSlacks, meanSlackHi));
+  // Small-sample conservative inflation + Popoviciu interval variance bound for overflow-censored gaps.
+  const inflatedVar = empVar * ((n + 1) / Math.max(1, n - 1)) + sumIntervalVarBound / n;
   const sigmaFloor = Math.max(avgMargin * 0.15, 1e-6);
-  const sigma2 = Math.max(variance, sigmaFloor * sigmaFloor);
+  const sigma2 = Math.max(inflatedVar, sigmaFloor * sigmaFloor);
   const tau = options.tau ?? Math.max(avgMargin, sigmaFloor);
   const tau2 = tau * tau;
 
-  // Anytime-valid mixture supermartingale radius (Johari et al. / Howard et al.)
+  // Anytime-valid normal-mixture CS radius (Johari et al. / Howard et al.): includes sigma2 scale factor.
   const ratio = (n * tau2 + sigma2) / sigma2;
   const logTerm = Math.max(0, 2 * Math.log((1 / adjustedAlpha) * Math.sqrt(ratio)));
-  const halfWidth = Math.sqrt(((n * tau2 + sigma2) / (n * n * tau2)) * logTerm);
+  const halfWidth = Math.sqrt(((sigma2 * (n * tau2 + sigma2)) / (n * n * tau2)) * logTerm);
 
-  const lowerBound = meanLo - halfWidth;
-  const upperBound = meanHi + halfWidth;
+  const lowerBound = meanSlackLo - halfWidth + avgMargin;
+  const upperBound = meanSlackHi + halfWidth + avgMargin;
 
   let decision: MsprtDecision = 'continue';
   let reason: string | null = null;
-  if (lowerBound > avgMargin) {
+  if (meanSlackLo - halfWidth > 0) {
     decision = 'reject-regression';
     reason = `Lower confidence sequence (${lowerBound.toFixed(3)}) exceeds regression margin (${avgMargin.toFixed(3)})`;
-  } else if (upperBound <= avgMargin) {
+  } else if (meanSlackHi + halfWidth <= 0) {
     decision = 'accept-noninferior';
     reason = `Upper confidence sequence (${upperBound.toFixed(3)}) fits inside margin (${avgMargin.toFixed(3)})`;
   }
@@ -282,16 +342,69 @@ export function compareBenchmarkFiles(
   candidateJson: string,
   alpha = 0.05,
 ): BenchComparisonReport {
+  if (!Number.isFinite(alpha) || alpha <= 0 || alpha >= 1) {
+    return { status: 'invalid', results: [] };
+  }
   const base = BenchFileSchema.parse(JSON.parse(baselineJson));
   const cand = BenchFileSchema.parse(JSON.parse(candidateJson));
+  if (base.metrics.length === 0) {
+    return { status: 'invalid', results: [] };
+  }
   const candByMetric = new Map(cand.metrics.map((m) => [m.metric, m]));
   const metricCount = base.metrics.length;
   const results: MsprtResult[] = [];
 
   for (const bm of base.metrics) {
     const cm = candByMetric.get(bm.metric);
-    if (!cm) continue;
-    const cBySeed = new Map(cm.samples.map((s) => [s.seed, s]));
+    if (!cm) {
+      results.push({
+        metric: bm.metric,
+        decision: 'invalid',
+        samples: 0,
+        meanDelta: 0,
+        margin: bm.absFloor,
+        lowerBound: 0,
+        upperBound: 0,
+        halfWidth: 0,
+        adjustedAlpha: alpha / metricCount,
+        reason: `Candidate missing required metric "${bm.metric}"`,
+      });
+      continue;
+    }
+    const baseSeeds = new Set<number>();
+    const cBySeed = new Map<number, (typeof cm.samples)[number]>();
+    let dupSeed: number | null = null;
+    for (const s of cm.samples) {
+      if (cBySeed.has(s.seed)) {
+        dupSeed = s.seed;
+        break;
+      }
+      cBySeed.set(s.seed, s);
+    }
+    if (dupSeed === null) {
+      for (const s of bm.samples) {
+        if (baseSeeds.has(s.seed)) {
+          dupSeed = s.seed;
+          break;
+        }
+        baseSeeds.add(s.seed);
+      }
+    }
+    if (dupSeed !== null) {
+      results.push({
+        metric: bm.metric,
+        decision: 'invalid',
+        samples: 0,
+        meanDelta: 0,
+        margin: bm.absFloor,
+        lowerBound: 0,
+        upperBound: 0,
+        halfWidth: 0,
+        adjustedAlpha: alpha / metricCount,
+        reason: `Duplicate seed ${dupSeed} in metric "${bm.metric}"`,
+      });
+      continue;
+    }
     const pairs: PairedSample[] = [];
     for (const bs of bm.samples) {
       const cs = cBySeed.get(bs.seed);
@@ -302,9 +415,9 @@ export function compareBenchmarkFiles(
         candidateValue: cs.value,
         baselineDelayFrames: bs.delayFrames,
         candidateDelayFrames: cs.delayFrames,
-        failedRollbacks: Math.max(bs.failedRollbacks, cs.failedRollbacks),
-        resyncs: Math.max(bs.resyncs, cs.resyncs),
-        hashMismatches: Math.max(bs.hashMismatches, cs.hashMismatches),
+        failedRollbacks: cs.failedRollbacks,
+        resyncs: cs.resyncs,
+        hashMismatches: cs.hashMismatches,
       });
     }
     results.push(
@@ -330,15 +443,24 @@ function parseCli(argv: readonly string[]): void {
   let jsonMode = false;
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i]!;
-    if (arg === '--baseline' && argv[i + 1]) baselinePath = argv[++i]!;
-    else if (arg === '--candidate' && argv[i + 1]) candidatePath = argv[++i]!;
-    else if (arg === '--alpha' && argv[i + 1]) alpha = Number(argv[++i]);
-    else if (arg === '--json') jsonMode = true;
+    if (arg === '--baseline') {
+      baselinePath = takeFlagValue(argv, i, arg);
+      i += 1;
+    } else if (arg === '--candidate') {
+      candidatePath = takeFlagValue(argv, i, arg);
+      i += 1;
+    } else if (arg === '--alpha') {
+      alpha = Number(takeFlagValue(argv, i, arg));
+      i += 1;
+    } else if (arg === '--json') jsonMode = true;
   }
   if (!baselinePath || !candidatePath) {
     throw new Error(
       'Usage: node scripts/v2-sequential-bench.ts --baseline <a.json> --candidate <b.json> [--alpha 0.05] [--json]',
     );
+  }
+  if (!Number.isFinite(alpha) || alpha <= 0 || alpha >= 1) {
+    throw new Error(`Invalid --alpha value: ${alpha}`);
   }
   const report = compareBenchmarkFiles(readFileSync(baselinePath, 'utf8'), readFileSync(candidatePath, 'utf8'), alpha);
   if (jsonMode) console.log(JSON.stringify(report, null, 2));
@@ -354,6 +476,6 @@ function parseCli(argv: readonly string[]): void {
   else if (report.status === 'inconclusive' || report.status === 'invalid') process.exitCode = 2;
 }
 
-if (import.meta.main && process.argv[1] === fileURLToPath(import.meta.url)) {
+if (isMainModule(import.meta)) {
   parseCli(process.argv.slice(2));
 }

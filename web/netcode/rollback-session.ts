@@ -157,7 +157,8 @@ export class RollbackSession {
   }
 
   /** Admit a newly joined remote slot cleanly at `admissionFrame` with neutral delay seed. */
-  admitRemoteSlot(slot: number, admissionFrame: number): void {
+  admitRemoteSlot(slot: number, admissionFrame: number): boolean {
+    if (admissionFrame < this.core.getFrame() && !this.snapshots.get(admissionFrame)) return false;
     this.wire.resetExtBurst();
     if (!this.activeSlots.includes(slot)) this.activeSlots.push(slot);
     if (slot !== this.localSlot && !this.remoteSlots.includes(slot)) this.remoteSlots.push(slot);
@@ -165,6 +166,7 @@ export class RollbackSession {
     for (let f = admissionFrame; f < admissionFrame + this.delay; f += 1)
       this.tracker.recordInput(slot, f, NEUTRAL_INPUT);
     if (admissionFrame < this.core.getFrame()) this.scheduleRollback(admissionFrame);
+    return true;
   }
 
   /** Export a unified AdmissionBundle from the latest confirmed ring slot (D18). */

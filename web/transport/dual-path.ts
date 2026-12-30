@@ -22,6 +22,7 @@ export type FallbackReason =
   | 'direct-connect-timeout'
   | 'direct-rtt-degraded'
   | 'direct-disconnected'
+  | 'network-change'
   | 'manual-switch';
 
 export interface DualPathOptions {
@@ -36,7 +37,16 @@ export interface DualPathOptions {
   readonly reprobeBaseCooldownMs?: number | undefined;
   readonly reprobeMaxAttempts?: number | undefined;
   readonly healthyResetDwellMs?: number | undefined;
-  readonly mutantDisableCusum?: boolean | undefined;
+}
+
+function assertPositiveFinite(name: string, value: number): number {
+  if (!Number.isFinite(value) || value <= 0) throw new RangeError(`${name} must be a positive finite number`);
+  return value;
+}
+
+function assertNonNegativeFinite(name: string, value: number): number {
+  if (!Number.isFinite(value) || value < 0) throw new RangeError(`${name} must be a non-negative finite number`);
+  return value;
 }
 
 /**
@@ -65,7 +75,6 @@ export class DualPathTransport implements TransportAdapter {
   private readonly reprobeBaseCooldownMs: number;
   private readonly reprobeMaxAttempts: number;
   private readonly healthyResetDwellMs: number;
-  private readonly mutantDisableCusum: boolean;
   private readonly inputHandlers = new Set<(fromSlot: number, payload: Uint8Array) => void>();
   private readonly controlHandlers = new Set<(fromSlot: number, message: ControlMessage) => void>();
 
@@ -78,7 +87,8 @@ export class DualPathTransport implements TransportAdapter {
   private directConnectedAtMs: number | null = null;
   private cusumScore = 0;
   private lastFallbackAtMs: number | null = null;
-  private reprobeFailures = 0;
+  private reprobeEligible = false;
+  private reprobeAttemptsUsed = 0;
   private lastFallbackReason: FallbackReason | null = null;
   private unsubFns: Array<() => void> = [];
 
@@ -88,13 +98,23 @@ export class DualPathTransport implements TransportAdapter {
     this.direct = opts.direct;
     this.policy = opts.policy;
     this.onFallback = opts.onFallback;
-    this.cusumDriftMs = opts.cusumDriftMs ?? DIRECT_CUSUM_DRIFT_MS;
-    this.cusumThresholdMs = opts.cusumThresholdMs ?? DIRECT_CUSUM_THRESHOLD_MS;
-    this.lossWeightMs = opts.lossWeightMs ?? DIRECT_LOSS_WEIGHT_MS;
-    this.reprobeBaseCooldownMs = opts.reprobeBaseCooldownMs ?? DIRECT_REPROBE_BASE_COOLDOWN_MS;
-    this.reprobeMaxAttempts = opts.reprobeMaxAttempts ?? DIRECT_REPROBE_MAX_ATTEMPTS;
-    this.healthyResetDwellMs = opts.healthyResetDwellMs ?? DIRECT_HEALTHY_RESET_DWELL_MS;
-    this.mutantDisableCusum = opts.mutantDisableCusum ?? false;
+    this.cusumDriftMs = assertPositiveFinite('cusumDriftMs', opts.cusumDriftMs ?? DIRECT_CUSUM_DRIFT_MS);
+    this.cusumThresholdMs = assertPositiveFinite(
+      'cusumThresholdMs',
+      opts.cusumThresholdMs ?? DIRECT_CUSUM_THRESHOLD_MS,
+    );
+    this.lossWeightMs = assertNonNegativeFinite('lossWeightMs', opts.lossWeightMs ?? DIRECT_LOSS_WEIGHT_MS);
+    this.reprobeBaseCooldownMs = assertPositiveFinite(
+      'reprobeBaseCooldownMs',
+      opts.reprobeBaseCooldownMs ?? DIRECT_REPROBE_BASE_COOLDOWN_MS,
+    );
+    this.reprobeMaxAttempts = Math.trunc(
+      assertNonNegativeFinite('reprobeMaxAttempts', opts.reprobeMaxAttempts ?? DIRECT_REPROBE_MAX_ATTEMPTS),
+    );
+    this.healthyResetDwellMs = assertPositiveFinite(
+      'healthyResetDwellMs',
+      opts.healthyResetDwellMs ?? DIRECT_HEALTHY_RESET_DWELL_MS,
+    );
 
     this.unsubFns.push(
       this.sfu.onInputs((fromSlot, payload) => {
@@ -137,12 +157,13 @@ export class DualPathTransport implements TransportAdapter {
   }
 
   getReprobeAttempts(): number {
-    return this.reprobeFailures;
+    return this.reprobeAttemptsUsed;
   }
 
   /** True when a prior transient fallback has cooled down and direct-1v1 policy permits re-probing. */
   canReprobeDirect(nowMs: number): boolean {
     if (
+      !Number.isFinite(nowMs) ||
       this.activePath !== 'sfu' ||
       !this.direct ||
       this.activeProbeGeneration !== null ||
@@ -151,13 +172,13 @@ export class DualPathTransport implements TransportAdapter {
       return false;
     }
     if (
+      !this.reprobeEligible ||
       this.lastFallbackAtMs === null ||
-      this.reprobeFailures <= 0 ||
-      this.reprobeFailures >= this.reprobeMaxAttempts
+      this.reprobeAttemptsUsed >= this.reprobeMaxAttempts
     ) {
       return false;
     }
-    const backoffMs = this.reprobeBaseCooldownMs * (1 << Math.max(0, this.reprobeFailures - 1));
+    const backoffMs = this.reprobeBaseCooldownMs * 2 ** Math.min(30, this.reprobeAttemptsUsed);
     return nowMs >= this.lastFallbackAtMs + backoffMs;
   }
 
@@ -171,10 +192,12 @@ export class DualPathTransport implements TransportAdapter {
 
   /** Attempt to start probing 1v1 direct path; returns false immediately if policy forbids direct. */
   beginDirectProbe(nowMs: number): boolean {
+    if (!Number.isFinite(nowMs)) return false;
     if (!this.direct || !isDirectFastPathAllowed(this.policy)) {
       this.lastFallbackReason = this.policy.activeSlotCount !== 2 ? 'multi-party-sfu' : 'policy-sfu-only';
       return false;
     }
+    if (this.reprobeEligible) this.reprobeAttemptsUsed += 1;
     this.nextProbeGeneration += 1;
     this.activeProbeGeneration = this.nextProbeGeneration;
     this.directProbeStartedAtMs = nowMs;
@@ -184,6 +207,7 @@ export class DualPathTransport implements TransportAdapter {
 
   /** Promote to direct-1v1 once ICE/DTLS opens within the active probe's bounded deadline. */
   markDirectConnected(nowMs: number, probeGeneration?: number): boolean {
+    if (!Number.isFinite(nowMs)) return false;
     if (!this.direct || !isDirectFastPathAllowed(this.policy)) {
       this.fallbackToSfu('policy-sfu-only', nowMs);
       return false;
@@ -206,17 +230,40 @@ export class DualPathTransport implements TransportAdapter {
     return true;
   }
 
-  markDirectDisconnected(nowMs?: number): void {
+  markDirectDisconnected(nowMs?: number, reason: FallbackReason = 'direct-disconnected'): void {
+    const hadActiveOrProbe = this.activePath === 'direct-1v1' || this.activeProbeGeneration !== null;
     this.directReady = false;
     this.activeProbeGeneration = null;
     this.directProbeStartedAtMs = null;
-    if (this.activePath === 'direct-1v1') {
-      this.fallbackToSfu('direct-disconnected', nowMs);
+    if (hadActiveOrProbe) {
+      this.fallbackToSfu(reason, nowMs);
+    } else if (
+      reason === 'network-change' ||
+      reason === 'manual-switch' ||
+      reason === 'policy-sfu-only' ||
+      reason === 'multi-party-sfu'
+    ) {
+      this.reprobeEligible = false;
+      this.lastFallbackAtMs = null;
     }
+  }
+
+  /** Enforce the bounded probe connect deadline without scoring RTT/CUSUM. */
+  checkConnectDeadline(nowMs: number): TransportPath {
+    if (
+      Number.isFinite(nowMs) &&
+      this.directProbeStartedAtMs !== null &&
+      !this.directReady &&
+      nowMs - this.directProbeStartedAtMs > DIRECT_CONNECT_DEADLINE_MS
+    ) {
+      this.fallbackToSfu('direct-connect-timeout', nowMs);
+    }
+    return this.activePath;
   }
 
   /** Periodic health check enforcing bounded connect deadline and Page CUSUM degradation hysteresis. */
   evaluateHealth(nowMs: number, remoteSlot: number, lossDelta = 0): TransportPath {
+    if (!Number.isFinite(nowMs)) return this.activePath;
     if (
       this.directProbeStartedAtMs !== null &&
       !this.directReady &&
@@ -227,21 +274,25 @@ export class DualPathTransport implements TransportAdapter {
     }
 
     if (this.activePath === 'direct-1v1' && this.direct) {
-      if (this.directConnectedAtMs !== null && nowMs - this.directConnectedAtMs >= this.healthyResetDwellMs) {
-        this.reprobeFailures = 0;
-      }
       const directRtt = this.direct.getRttMs(remoteSlot);
       const sfuRtt = this.sfu.getRttMs(remoteSlot);
-      const excess = directRtt - sfuRtt + Math.max(0, lossDelta) * this.lossWeightMs;
-      if (this.mutantDisableCusum) {
-        if (excess > this.cusumDriftMs) {
-          this.fallbackToSfu('direct-rtt-degraded', nowMs);
-        }
-      } else {
+      if (Number.isFinite(directRtt) && Number.isFinite(sfuRtt)) {
+        const safeLoss = Number.isFinite(lossDelta) ? Math.max(0, lossDelta) : 0;
+        const excess = directRtt - sfuRtt + safeLoss * this.lossWeightMs;
         this.cusumScore = Math.max(0, this.cusumScore + excess - this.cusumDriftMs);
         if (this.cusumScore >= this.cusumThresholdMs) {
           this.fallbackToSfu('direct-rtt-degraded', nowMs);
+          return this.activePath;
         }
+      }
+      if (
+        this.cusumScore === 0 &&
+        this.directConnectedAtMs !== null &&
+        nowMs - this.directConnectedAtMs >= this.healthyResetDwellMs
+      ) {
+        this.reprobeAttemptsUsed = 0;
+        this.reprobeEligible = false;
+        this.lastFallbackAtMs = null;
       }
     }
     return this.activePath;
@@ -316,8 +367,16 @@ export class DualPathTransport implements TransportAdapter {
     const isNetworkFailure =
       reason === 'direct-connect-timeout' || reason === 'direct-rtt-degraded' || reason === 'direct-disconnected';
     if (isNetworkFailure) {
-      if (nowMs !== undefined) this.lastFallbackAtMs = nowMs;
-      this.reprobeFailures += 1;
+      if (nowMs !== undefined && Number.isFinite(nowMs)) {
+        this.lastFallbackAtMs = nowMs;
+        this.reprobeEligible = true;
+      } else {
+        this.reprobeEligible = false;
+        this.lastFallbackAtMs = null;
+      }
+    } else {
+      this.reprobeEligible = false;
+      this.lastFallbackAtMs = null;
     }
     this.onFallback?.(reason);
   }

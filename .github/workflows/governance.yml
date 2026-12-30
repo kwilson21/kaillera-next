@@ -45,9 +45,15 @@ jobs:
         if: github.event_name == 'pull_request'
         env:
           PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
-        run: node scripts/check-path-guards.ts --base origin/main
+          BASE_REF: ${{ github.base_ref }}
+        run: node scripts/check-path-guards.ts --base "origin/${BASE_REF:-main}"
+      - name: V2 Impact-Selector Historical Backtest (full history)
+        run: npm run impact:backtest
       - name: V2 Agentic Tabu, Orphan & Epsilon-Dominance Gate (PR diff)
         if: github.event_name == 'pull_request'
+        env:
+          BASE_REF: ${{ github.base_ref }}
         run: |
-          node scripts/emit-v2-metrics.ts --write /tmp/v2-metrics-candidate.json
-          node scripts/check-agentic-promotion.ts --base origin/main --metrics-baseline tests/v2-metrics-baseline.json --metrics-candidate /tmp/v2-metrics-candidate.json
+          METRICS_OUT="$RUNNER_TEMP/v2-metrics-candidate.json"
+          node scripts/emit-v2-metrics.ts --write "$METRICS_OUT"
+          node scripts/check-agentic-promotion.ts --base "origin/${BASE_REF:-main}" --metrics-baseline tests/v2-metrics-baseline.json --metrics-candidate "$METRICS_OUT"
