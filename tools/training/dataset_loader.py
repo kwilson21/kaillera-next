@@ -238,7 +238,11 @@ def _finalize_group(group: _MatchGroup, *, require_replay_metadata: bool) -> Non
 
 
 def load_v2_dataset_bundle(
-    dataset_dir: Path, max_matches: int = 40, *, require_replay_metadata: bool = True
+    dataset_dir: Path,
+    max_matches: int = 40,
+    *,
+    require_replay_metadata: bool = True,
+    game_weights: dict[str, float] | None = None,
 ) -> tuple[list[RealRecord], list[RealRecord], list[JoinedReplayMatch], int]:
     """Load consented v2 `.krec` and grouped manifest chunks with trusted contributor & multiplayer metadata."""
     if not dataset_dir.exists():
@@ -313,8 +317,13 @@ def load_v2_dataset_bundle(
         return [], [], [], 0
     split_in = [(frozenset(g.contributors), len(g.records), g.games) for g in valid_groups]
     tr_idx, te_idx = split_items_by_contributor(split_in)
+    train_recs: list[RealRecord] = []
+    for i in tr_idx:
+        grp = valid_groups[i]
+        mult = max(1, min(4, round(max(game_weights.get(g, 1.0) for g in grp.games)))) if game_weights and grp.games else 1
+        train_recs.extend(grp.records * mult)
     return (
-        [r for i in tr_idx for r in valid_groups[i].records],
+        train_recs,
         [r for i in te_idx for r in valid_groups[i].records],
         [m for i in te_idx for m in valid_groups[i].replay_matches],
         len(valid_groups),

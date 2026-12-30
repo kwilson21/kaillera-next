@@ -86,3 +86,65 @@ export class SnapshotRing {
     return this.tagVals[idx];
   }
 }
+
+/** Zero-GC 4-slot flat ReadonlyMap backing `RollbackSession` per-frame inputs. */
+export class SlotInputMap implements ReadonlyMap<number, N64Input> {
+  private readonly slots: Array<N64Input | undefined> = [undefined, undefined, undefined, undefined];
+  private count = 0;
+
+  reset(): void {
+    this.slots[0] = undefined;
+    this.slots[1] = undefined;
+    this.slots[2] = undefined;
+    this.slots[3] = undefined;
+    this.count = 0;
+  }
+
+  setSlot(slot: number, input: N64Input): void {
+    if (this.slots[slot] === undefined) this.count += 1;
+    this.slots[slot] = input;
+  }
+
+  get size(): number {
+    return this.count;
+  }
+
+  get(key: number): N64Input | undefined {
+    return key >= 0 && key < 4 ? this.slots[key] : undefined;
+  }
+
+  has(key: number): boolean {
+    return key >= 0 && key < 4 && this.slots[key] !== undefined;
+  }
+
+  forEach(callbackfn: (value: N64Input, key: number, map: ReadonlyMap<number, N64Input>) => void): void {
+    for (let s = 0; s < 4; s += 1) {
+      const inp = this.slots[s];
+      if (inp !== undefined) callbackfn(inp, s, this);
+    }
+  }
+
+  *entries(): MapIterator<[number, N64Input]> {
+    for (let s = 0; s < 4; s += 1) {
+      const inp = this.slots[s];
+      if (inp !== undefined) yield [s, inp];
+    }
+  }
+
+  *keys(): MapIterator<number> {
+    for (let s = 0; s < 4; s += 1) {
+      if (this.slots[s] !== undefined) yield s;
+    }
+  }
+
+  *values(): MapIterator<N64Input> {
+    for (let s = 0; s < 4; s += 1) {
+      const inp = this.slots[s];
+      if (inp !== undefined) yield inp;
+    }
+  }
+
+  [Symbol.iterator](): MapIterator<[number, N64Input]> {
+    return this.entries();
+  }
+}

@@ -308,7 +308,8 @@ export class RollbackWireTransport {
     this.tickCount += 1;
     this.lastSendMs = nowMs;
     this.stallStartMs = null;
-    [this.stalledTotalTicks, this.stalledTicksSinceSend] = [0, 0];
+    this.stalledTotalTicks = 0;
+    this.stalledTicksSinceSend = 0;
     if (!inputsEqual(input, NEUTRAL_INPUT)) this.activityOrLossFrames = ROLLBACK_ACTIVITY_OR_LOSS_FRAMES;
     else if (this.activityOrLossFrames > 0) this.activityOrLossFrames -= 1;
     if (this.lossHealFrames > 0) this.lossHealFrames -= 1;

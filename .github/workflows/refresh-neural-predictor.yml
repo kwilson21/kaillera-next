@@ -22,25 +22,42 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          # Setting REFRESH_PR_TOKEN (fine-grained PAT or GitHub App token) lets automated PRs trigger required checks.
+          token: ${{ secrets.REFRESH_PR_TOKEN || github.token }}
 
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: '3.13'
 
-      - name: Train and verify v2 neural predictor via tools/training/
+      - name: Train, verify, and run Champion-vs-Challenger gate
+        id: train
         env:
           PROD_URL: ${{ secrets.PROD_URL }}
           PROD_KEY: ${{ secrets.PROD_KEY }}
           DATASET_DIR: ${{ vars.TRAINING_DATASET_DIR }}
         run: |
+          DECISION_OUT="$RUNNER_TEMP/champion-decision.json"
           if [ -n "${DATASET_DIR:-}" ] && [ -d "${DATASET_DIR}" ] && [ -n "$(find "${DATASET_DIR}" \( -name '*.krec' -o -name '*.krec.gz' \) -print -quit)" ]; then
-            python3 -m tools.training.train_predictor --dataset-dir "${DATASET_DIR}" --output web/static/neural_predictor_model.json
+            python3 -m tools.training.train_predictor \
+              --dataset-dir "${DATASET_DIR}" \
+              --champion web/static/neural_predictor_model.json \
+              --adaptive-state tools/training/adaptive_state.json \
+              --decision-out "$DECISION_OUT" \
+              --output web/static/neural_predictor_model.json
           else
             echo "No consented .krec dataset directory configured; running v2 native trainer verification-only mode."
-            python3 -m tools.training.train_predictor --verify-only
+            python3 -m tools.training.train_predictor \
+              --verify-only \
+              --champion web/static/neural_predictor_model.json \
+              --adaptive-state tools/training/adaptive_state.json \
+              --decision-out "$DECISION_OUT"
           fi
           python3 tools/benchmark_neural_predictor.py
+          DECISION=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("decision","CODE_FAILURE"))' "$DECISION_OUT")
+          echo "decision=$DECISION" >> "$GITHUB_OUTPUT"
+          echo "Champion-vs-Challenger decision: $DECISION"
 
       - name: Run v2 training unit & schema contract tests
         run: |
@@ -97,23 +114,34 @@ jobs:
               fh.write("changed=" + ("true" if changed else "false") + "\n")
           ' "$GITHUB_OUTPUT"
 
-      - name: Open or update refresh PR
+      - name: Open or update refresh PR (auto-merge when statistical gate clears)
         if: always() && steps.record_health.outcome == 'success'
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.REFRESH_PR_TOKEN || github.token }}
           JOB_STATUS: ${{ job.status }}
+          RUN_ID: ${{ github.run_id }}
           MODEL_CHANGED: ${{ steps.diff.outputs.changed }}
+          CHAMPION_DECISION: ${{ steps.train.outputs.decision }}
+          HAS_REFRESH_TOKEN: ${{ secrets.REFRESH_PR_TOKEN != '' }}
         run: |
-          if [ "${JOB_STATUS}" != "success" ] || [ "${MODEL_CHANGED:-false}" != "true" ]; then
-            git checkout -- web/static/neural_predictor_model.json || true
+          DECISION_JSON="$RUNNER_TEMP/champion-decision.json"
+          ENABLE_AUTO_MERGE="false"
+          if [ "${JOB_STATUS}" != "success" ] || [ "${CHAMPION_DECISION:-CODE_FAILURE}" = "CODE_FAILURE" ]; then
+            git checkout -- web/static/neural_predictor_model.json tools/training/adaptive_state.json || true
             FILES=(governance/job-health/refresh-neural-predictor.json)
             BRANCH="chore/refresh-neural-predictor-health"
-          else
-            FILES=(web/static/neural_predictor_model.json governance/job-health/refresh-neural-predictor.json)
+          elif [ "${CHAMPION_DECISION:-}" = "PROMOTE_CHALLENGER" ] && [ "${MODEL_CHANGED:-false}" = "true" ]; then
+            FILES=(web/static/neural_predictor_model.json tools/training/adaptive_state.json governance/job-health/refresh-neural-predictor.json)
             BRANCH="chore/refresh-neural-predictor"
+            ENABLE_AUTO_MERGE="true"
+          else
+            git checkout -- web/static/neural_predictor_model.json || true
+            FILES=(governance/job-health/refresh-neural-predictor.json tools/training/adaptive_state.json)
+            BRANCH="chore/refresh-neural-predictor-health"
+            ENABLE_AUTO_MERGE="true"
           fi
           if [ -z "$(git status --porcelain -- "${FILES[@]}")" ]; then
-            echo "No model or job-health changes to commit."
+            echo "No model, adaptive-state, or job-health changes to commit."
             exit 0
           fi
           git config user.name "github-actions[bot]"
@@ -121,30 +149,56 @@ jobs:
           git checkout -B "$BRANCH"
           git add "${FILES[@]}"
 
-          if [ "${JOB_STATUS}" != "success" ]; then
+          if [ "${JOB_STATUS}" != "success" ] || [ "${CHAMPION_DECISION:-CODE_FAILURE}" = "CODE_FAILURE" ]; then
             COMMIT_MSG="chore(predictor): record failed refresh-neural-predictor K6 health stamp"
             PR_TITLE="chore(predictor): record failed refresh-neural-predictor K6 health stamp"
-            SUMMARY="Automated weekly neural-predictor refresh FAILED (run ${{ github.run_id }}). Recorded K6 failure health stamp with model weights untouched; inspect workflow logs."
-          elif [ "${MODEL_CHANGED:-false}" = "true" ]; then
-            COMMIT_MSG="chore(predictor): refresh prod-calibrated neural input predictor and K6 health stamp"
+            SUMMARY="Automated weekly neural-predictor refresh FAILED or hit CODE_FAILURE (run ${RUN_ID}). Auto-merge disabled; weights and adaptive priors untouched."
+          elif [ "${CHAMPION_DECISION:-}" = "PROMOTE_CHALLENGER" ] && [ "${MODEL_CHANGED:-false}" = "true" ]; then
+            COMMIT_MSG="chore(predictor): promote statistically validated neural input predictor"
             PR_TITLE="chore(predictor): refresh prod-calibrated neural input predictor"
-            SUMMARY="$(python3 - <<'PY'
-          import json
+            SUMMARY="$(DECISION_JSON="$DECISION_JSON" python3 - <<'PY'
+          import json, os, pathlib
           d = json.load(open("web/static/neural_predictor_model.json"))
-          v = d["verification"]
-          p = d["profile"]
-          print(f"- Source: `{p['source']}` (matches={p['matches_sampled']}, mispredictions={p['mispredictions_sampled']})")
-          print(f"- SHA-256: `{d['sha256'][:16]}...`")
-          print(f"- Held-out rollback reduction: **{v['heldout_rollback_reduction']:.1%}**")
-          print(f"- Held-out replay-step reduction: **{v['heldout_replay_step_reduction']:.1%}**")
-          print(f"- Ramp replay-step reduction: **{v['ramp_replay_step_reduction']:.1%}**")
-          print(f"- Adversarial replay-step delta: **{v['adversarial_replay_step_delta']:+.2%}**")
+          v, p = d["verification"], d["profile"]
+          lines = [
+              f"- Source: `{p['source']}` (matches={p['matches_sampled']}, mispredictions={p['mispredictions_sampled']})",
+              f"- SHA-256: `{d['sha256'][:16]}...`",
+              f"- Held-out rollback reduction vs stock: **{v['heldout_rollback_reduction']:.1%}**",
+              f"- Held-out replay-step reduction vs stock: **{v['heldout_replay_step_reduction']:.1%}**",
+              f"- Ramp replay-step reduction: **{v['ramp_replay_step_reduction']:.1%}**",
+              f"- Adversarial replay-step delta: **{v['adversarial_replay_step_delta']:+.2%}**",
+          ]
+          dp = pathlib.Path(os.environ["DECISION_JSON"])
+          if dp.exists():
+              rep = json.loads(dp.read_text())
+              lines.append("")
+              lines.append(f"- Champion-vs-Challenger: **`{rep.get('decision')}`** (e-value `{rep.get('e_value')}`, CVaR90 `{rep.get('cvar90_step_delta', 0):+.2%}`)")
+              lines.append(f"- Rollback gain vs Champion: **`{rep.get('primary_rb_improvement', 0):+.2%}`** (LCB `{rep.get('primary_rb_ci_low', 0):+.2%}`)")
+              lines.append(f"- Step gain vs Champion: **`{rep.get('primary_step_improvement', 0):+.2%}`** (LCB `{rep.get('primary_step_ci_low', 0):+.2%}`)")
+          print("\n".join(lines))
           PY
           )"
           else
-            COMMIT_MSG="chore(predictor): update refresh-neural-predictor K6 health stamp"
+            COMMIT_MSG="chore(predictor): keep champion, update adaptive priors and K6 health stamp"
             PR_TITLE="chore(predictor): update refresh-neural-predictor K6 health stamp"
-            SUMMARY="Automated weekly neural-predictor verification succeeded (run ${{ github.run_id }}); weights unchanged, K6 health stamp refreshed."
+            SUMMARY="$(DECISION_JSON="$DECISION_JSON" RUN_ID="$RUN_ID" python3 - <<'PY'
+          import json, os, pathlib
+          lines = [f"Weekly refresh run `{os.environ['RUN_ID']}` kept the committed Champion weights and updated K6 health + adaptive priors."]
+          dp = pathlib.Path(os.environ["DECISION_JSON"])
+          if dp.exists():
+              rep = json.loads(dp.read_text())
+              modes = ", ".join(rep.get("failure_modes", [])) or "none"
+              lines.append(f"- Champion-vs-Challenger: **`{rep.get('decision')}`** (modes: `{modes}`)")
+              lines.append(f"- Rollback vs Champion: `{rep.get('primary_rb_improvement', 0):+.2%}` (LCB `{rep.get('primary_rb_ci_low', 0):+.2%}`)")
+              lines.append(f"- Steps vs Champion: `{rep.get('primary_step_improvement', 0):+.2%}` (LCB `{rep.get('primary_step_ci_low', 0):+.2%}`)")
+              lines.append(f"- e-value: `{rep.get('e_value')}` | CVaR90: `{rep.get('cvar90_step_delta', 0):+.2%}` | Adversarial: `{rep.get('adv_step_delta', 0):+.2%}`")
+          state_p = pathlib.Path("tools/training/adaptive_state.json")
+          if state_p.exists():
+              st = json.loads(state_p.read_text())
+              lines.append(f"- Next-week adaptive priors: `min_wrong_alpha={st['min_wrong_alpha']}`, `max_rl_bias_shift={st['max_rl_bias_shift']}`, `min_l2_reg={st['min_l2_reg']}`, `seed_offset={st['seed_offset']}`, `game_weights={st['game_weights']}`")
+          print("\n".join(lines))
+          PY
+          )"
           fi
 
           git commit -m "$COMMIT_MSG"
@@ -157,4 +211,10 @@ jobs:
             gh pr create --base main --head "$BRANCH" \
               --title "$PR_TITLE" \
               --body "$SUMMARY"
+          fi
+          if [ "${ENABLE_AUTO_MERGE}" = "true" ]; then
+            if [ "${HAS_REFRESH_TOKEN}" != "true" ]; then
+              echo "::notice::REFRESH_PR_TOKEN is not configured; GitHub suppresses required checks on GITHUB_TOKEN PRs until configured."
+            fi
+            gh pr merge "$BRANCH" --auto --squash || echo "::warning::Could not enable auto-merge on $BRANCH"
           fi

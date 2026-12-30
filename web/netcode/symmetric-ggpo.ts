@@ -23,6 +23,9 @@ export interface SymmetricGgpoDecision {
   readonly softThrottled: boolean;
 }
 
+const DECISION_CLEAR: SymmetricGgpoDecision = { waitingSlots: null, softThrottled: false };
+const DECISION_SOFT: SymmetricGgpoDecision = { waitingSlots: null, softThrottled: true };
+
 /** Converts `(ackFrame, 8-bit nackMask)` into the inclusive missing `[fromFrame, toFrame]` range. */
 export function nackMaskToRange(
   ackFrame: number,
@@ -113,16 +116,18 @@ export class SymmetricGgpoTracker {
     delayFrames: number,
     isPhantom?: (slot: number) => boolean,
   ): SymmetricGgpoDecision {
-    const hardSlots: number[] = [];
+    let hardSlots: number[] | null = null;
     let softThrottled = false;
 
-    for (const s of remoteSlots) {
+    for (let i = 0; i < remoteSlots.length; i += 1) {
+      const s = remoteSlots[i]!;
       if (isSlotSealedDone(tracker, s)) continue;
       const frameAdv = simFrame - tracker.getHighestContiguous(s);
 
       if (this.hasBidirectional[s] === 0) {
         if (frameAdv <= EDGE_STALL_DEPTH && frameAdv >= delayFrames + GGPO_HARD_THROTTLE_OFFSET) {
-          hardSlots.push(s);
+          if (hardSlots === null) hardSlots = [s];
+          else hardSlots.push(s);
         } else if (!isPhantom?.(s) && frameAdv >= delayFrames + GGPO_SOFT_THROTTLE_OFFSET) {
           softThrottled = true;
         }
@@ -152,15 +157,18 @@ export class SymmetricGgpoTracker {
       }
 
       if (frameAdv >= EDGE_STALL_DEPTH || (this.clockSkew[s] ?? 0) >= GGPO_HARD_THROTTLE_OFFSET) {
-        hardSlots.push(s);
+        if (hardSlots === null) hardSlots = [s];
+        else hardSlots.push(s);
       } else if (!isPhantom?.(s) && (this.clockSkew[s] ?? 0) >= GGPO_SOFT_THROTTLE_OFFSET) {
         softThrottled = true;
       }
     }
 
-    return hardSlots.length > 0
+    return hardSlots !== null
       ? { waitingSlots: hardSlots, softThrottled: false }
-      : { waitingSlots: null, softThrottled };
+      : softThrottled
+        ? DECISION_SOFT
+        : DECISION_CLEAR;
   }
 
   /** Side-effect-free hard-stall check for instant 0 ms wakeup when a packet/ack arrives mid-stall. */
@@ -170,7 +178,8 @@ export class SymmetricGgpoTracker {
     simFrame: number,
     delayFrames: number,
   ): boolean {
-    for (const s of remoteSlots) {
+    for (let i = 0; i < remoteSlots.length; i += 1) {
+      const s = remoteSlots[i]!;
       if (isSlotSealedDone(tracker, s)) continue;
       const frameAdv = simFrame - tracker.getHighestContiguous(s);
       if (this.hasBidirectional[s] === 0) {
@@ -190,7 +199,8 @@ export class SymmetricGgpoTracker {
   }
 
   isHighRtt(tracker: ConfirmedTracker, remoteSlots: readonly number[]): boolean {
-    for (const s of remoteSlots) {
+    for (let i = 0; i < remoteSlots.length; i += 1) {
+      const s = remoteSlots[i]!;
       if (isSlotSealedDone(tracker, s)) continue;
       if (
         this.hasBidirectional[s] === 1 &&

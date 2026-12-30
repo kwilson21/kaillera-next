@@ -7,13 +7,10 @@ import {
   STICK_MIN,
   WIRE_VERSION,
 } from '../constants.ts';
-import { commitAnchor, resolveAnchor, type InputDecodeContext, type ResolvedAnchor } from './wire-anchors.ts';
+import { commitAnchor, reconstructRollover, type InputDecodeContext, type ResolvedAnchor } from './wire-anchors.ts';
 export { createInputDecodeContext, type InputDecodeContext } from './wire-anchors.ts';
 
-/**
- * Single N64 controller input frame (exact stick matching, zero tolerance).
- * buttons: 16-bit bitmask; lx/ly/cx/cy: signed 8-bit axes [-128, 127].
- */
+/** Single N64 controller input frame (exact stick matching, zero tolerance). */
 export interface N64Input {
   readonly buttons: number;
   readonly lx: number;
@@ -23,21 +20,17 @@ export interface N64Input {
 }
 
 export const NEUTRAL_INPUT: N64Input = { buttons: 0, lx: 0, ly: 0, cx: 0, cy: 0 };
+const NEUTRAL_FRAMES: readonly N64Input[] = [NEUTRAL_INPUT];
 
 export interface InputPacket {
   readonly version: number;
   readonly attemptId: number;
   readonly slot: number;
-  /** Newest input frame included in `frames` (descending order: startFrame, startFrame-1, ...). */
-  readonly startFrame: number;
-  /** Highest contiguous frame received by sender across remote peers (explicit ack, D7). */
-  readonly ackFrame: number;
-  /** Ordered newest-first: frames[0] belongs to startFrame, frames[i] belongs to startFrame - i. */
+  readonly startFrame: number; // Newest frame in `frames` (descending order).
+  readonly ackFrame: number; // Highest contiguous frame received across remote peers (-1 unknown).
   readonly frames: readonly N64Input[];
-  /** 2-bit generation counter (0..3) stamped across paused resync boundaries. */
-  readonly resyncGen?: number | undefined;
-  /** Optional 8-bit hole mask relative to `ackFrame + 1` in 2P unordered piggybacked NACK (bits 0..7). */
-  readonly nackMask?: number | undefined;
+  readonly resyncGen?: number | undefined; // 2-bit generation counter (0..3).
+  readonly nackMask?: number | undefined; // Optional 8-bit hole mask relative to ackFrame + 1.
 }
 
 export interface EncodeInputPacketOptions {
@@ -63,16 +56,7 @@ export type DecodeResult =
   | { readonly ok: true; readonly packet: InputPacket }
   | { readonly ok: false; readonly code: DecodeFailureCode };
 
-// Wire v3 layouts (big-endian):
-// Form 1 — compact1f / compact2f (3B neutral 1f; 4B+ for non-neutral 1f or 2f):
-//   [ver=3(3b)|slot(2b)|resyncGen(2b)|1] [attemptTag4(4b)|ackDelta4(4b)] [startFrameLow8]
-//   [if len >= 4: b3 = sameAsPrev(0x80) | hasFrame1(0x40) | mask0(bits 0..5)] + f0 fields
-//   [if hasFrame1 && !sameAsPrev: xorMask(bits 0..5) + changed f1 fields]
-// Form 2 (5B + optional 12B ext + compact frame0/delta payload):
-//   [ver=3(3b)|slot(2b)|resyncGen(2b)|0] [hasExt(1b)|attemptTag4(4b)|countMinus1(3b)]
-//   [startFrameLow16(u16)] [ackDelta8(u8, 255=>ack=-1)] [+attemptId(u32)+startFrame(u32)+ackFrame(i32) if hasExt]
-//   Frame 0: fieldMask(bits 0..5: blo,bhi,lx,ly,cx,cy; bit 6: hasNackMask) + [nackMask(u8)] + non-zero bytes
-//   Frames 1..N-1: [0x80|runLen(1..7)] OR [xorMask(bits 0..5)] + changed bytes
+// Wire v3 (big-endian): Form 1 = 3B neutral or 4B+ compact 1f/2f; Form 2 = 5B (+12B ext) + f0/nack + RLE/XOR deltas.
 const SHORT_NEUTRAL_BYTES = 3;
 const FORM2_BASE_BYTES = 5;
 const FORM2_EXT_BYTES = 12;
@@ -84,7 +68,15 @@ export function inputsEqual(a: N64Input, b: N64Input): boolean {
   return a.buttons === b.buttons && a.lx === b.lx && a.ly === b.ly && a.cx === b.cx && a.cy === b.cy;
 }
 
+const POPCOUNT6 = new Uint8Array(64);
+for (let i = 0; i < 64; i += 1) {
+  let c = 0;
+  for (let bit = 0; bit < 6; bit += 1) if ((i & (1 << bit)) !== 0) c += 1;
+  POPCOUNT6[i] = c;
+}
+
 export function clampAxis(value: number): number {
+  if ((value | 0) === value) return value < STICK_MIN ? STICK_MIN : value > STICK_MAX ? STICK_MAX : value;
   const t = Math.trunc(value);
   return t < STICK_MIN ? STICK_MIN : t > STICK_MAX ? STICK_MAX : t;
 }
@@ -109,47 +101,73 @@ export function peekInputSlot(bytes: Uint8Array): number | null {
 
 const READ_STATE = new Int32Array(6);
 
-function computeXorMask(a: N64Input, pb: number, plx: number, ply: number, pcx: number, pcy: number): number {
+function computeRawMask(
+  b: number,
+  lx: number,
+  ly: number,
+  cx: number,
+  cy: number,
+  pb: number,
+  plx: number,
+  ply: number,
+  pcx: number,
+  pcy: number,
+): number {
   return (
-    ((a.buttons & 0xff) !== (pb & 0xff) ? F_BLO : 0) |
-    (((a.buttons >>> 8) & 0xff) !== ((pb >>> 8) & 0xff) ? F_BHI : 0) |
-    (clampAxis(a.lx) !== plx ? F_LX : 0) |
-    (clampAxis(a.ly) !== ply ? F_LY : 0) |
-    (clampAxis(a.cx) !== pcx ? F_CX : 0) |
-    (clampAxis(a.cy) !== pcy ? F_CY : 0)
+    ((b & 0xff) !== (pb & 0xff) ? F_BLO : 0) |
+    (((b >>> 8) & 0xff) !== ((pb >>> 8) & 0xff) ? F_BHI : 0) |
+    (lx !== plx ? F_LX : 0) |
+    (ly !== ply ? F_LY : 0) |
+    (cx !== pcx ? F_CX : 0) |
+    (cy !== pcy ? F_CY : 0)
   );
 }
 
 function readMaskedFields(bytes: Uint8Array, off: number, mask: number, base: N64Input): void {
-  let [b, lx, ly, cx, cy] = [base.buttons, base.lx, base.ly, base.cx, base.cy];
+  let b = base.buttons;
+  let lx = base.lx;
+  let ly = base.ly;
+  let cx = base.cx;
+  let cy = base.cy;
   if ((mask & F_BLO) !== 0) b = (b & 0xff00) | bytes[off++]!;
   if ((mask & F_BHI) !== 0) b = (b & 0x00ff) | (bytes[off++]! << 8);
   if ((mask & F_LX) !== 0) lx = (bytes[off++]! << 24) >> 24;
   if ((mask & F_LY) !== 0) ly = (bytes[off++]! << 24) >> 24;
   if ((mask & F_CX) !== 0) cx = (bytes[off++]! << 24) >> 24;
   if ((mask & F_CY) !== 0) cy = (bytes[off++]! << 24) >> 24;
-  [READ_STATE[0], READ_STATE[1], READ_STATE[2], READ_STATE[3], READ_STATE[4], READ_STATE[5]] = [off, b, lx, ly, cx, cy];
+  READ_STATE[0] = off;
+  READ_STATE[1] = b;
+  READ_STATE[2] = lx;
+  READ_STATE[3] = ly;
+  READ_STATE[4] = cx;
+  READ_STATE[5] = cy;
 }
 
 function writeU32(buf: Uint8Array, off: number, v: number): number {
   const u = v >>> 0;
-  [buf[off], buf[off + 1], buf[off + 2], buf[off + 3]] = [
-    (u >>> 24) & 0xff,
-    (u >>> 16) & 0xff,
-    (u >>> 8) & 0xff,
-    u & 0xff,
-  ];
+  buf[off] = (u >>> 24) & 0xff;
+  buf[off + 1] = (u >>> 16) & 0xff;
+  buf[off + 2] = (u >>> 8) & 0xff;
+  buf[off + 3] = u & 0xff;
   return off + 4;
 }
 
-function writeFieldBytes(buf: Uint8Array, off: number, mask: number, f: N64Input): number {
-  const b = f.buttons & 0xffff;
+function writeRawFields(
+  buf: Uint8Array,
+  off: number,
+  mask: number,
+  b: number,
+  lx: number,
+  ly: number,
+  cx: number,
+  cy: number,
+): number {
   if ((mask & F_BLO) !== 0) buf[off++] = b & 0xff;
   if ((mask & F_BHI) !== 0) buf[off++] = (b >>> 8) & 0xff;
-  if ((mask & F_LX) !== 0) buf[off++] = clampAxis(f.lx) & 0xff;
-  if ((mask & F_LY) !== 0) buf[off++] = clampAxis(f.ly) & 0xff;
-  if ((mask & F_CX) !== 0) buf[off++] = clampAxis(f.cx) & 0xff;
-  if ((mask & F_CY) !== 0) buf[off++] = clampAxis(f.cy) & 0xff;
+  if ((mask & F_LX) !== 0) buf[off++] = lx & 0xff;
+  if ((mask & F_LY) !== 0) buf[off++] = ly & 0xff;
+  if ((mask & F_CX) !== 0) buf[off++] = cx & 0xff;
+  if ((mask & F_CY) !== 0) buf[off++] = cy & 0xff;
   return off;
 }
 
@@ -183,7 +201,7 @@ export function encodeInputPacket(packet: InputPacket, opts?: EncodeInputPacketO
   let ply = clampAxis(f0.ly);
   let pcx = clampAxis(f0.cx);
   let pcy = clampAxis(f0.cy);
-  const f0Mask = computeXorMask(f0, 0, 0, 0, 0, 0);
+  const f0Mask = computeRawMask(pb, plx, ply, pcx, pcy, 0, 0, 0, 0, 0);
 
   const buf = ENCODE_SCRATCH;
   const hdr0 = ((INPUT_WIRE_VERSION & 0x07) << 5) | (slot << 3) | (resyncGen << 1);
@@ -204,18 +222,23 @@ export function encodeInputPacket(packet: InputPacket, opts?: EncodeInputPacketO
     if (count === 1) {
       if (f0Mask === 0) return buf.slice(0, SHORT_NEUTRAL_BYTES);
       buf[3] = f0Mask;
-      return buf.slice(0, writeFieldBytes(buf, 4, f0Mask, f0));
+      return buf.slice(0, writeRawFields(buf, 4, f0Mask, pb, plx, ply, pcx, pcy));
     }
     const f1 = packet.frames[1]!;
-    const xorMask = computeXorMask(f1, pb, plx, ply, pcx, pcy);
+    const b1 = f1.buttons & 0xffff;
+    const lx1 = clampAxis(f1.lx);
+    const ly1 = clampAxis(f1.ly);
+    const cx1 = clampAxis(f1.cx);
+    const cy1 = clampAxis(f1.cy);
+    const xorMask = computeRawMask(b1, lx1, ly1, cx1, cy1, pb, plx, ply, pcx, pcy);
     if (xorMask === 0) {
       buf[3] = 0xc0 | f0Mask;
-      return buf.slice(0, writeFieldBytes(buf, 4, f0Mask, f0));
+      return buf.slice(0, writeRawFields(buf, 4, f0Mask, pb, plx, ply, pcx, pcy));
     }
     buf[3] = 0x40 | f0Mask;
-    const off1 = writeFieldBytes(buf, 4, f0Mask, f0);
+    const off1 = writeRawFields(buf, 4, f0Mask, pb, plx, ply, pcx, pcy);
     buf[off1] = xorMask;
-    return buf.slice(0, writeFieldBytes(buf, off1 + 1, xorMask, f1));
+    return buf.slice(0, writeRawFields(buf, off1 + 1, xorMask, b1, lx1, ly1, cx1, cy1));
   }
 
   const ackOutOfRange = ackFrame !== -1 && (ackFrame < 0 || ackDelta < 0 || ackDelta > 254);
@@ -232,14 +255,35 @@ export function encodeInputPacket(packet: InputPacket, opts?: EncodeInputPacketO
 
   buf[off++] = f0Mask | (nackMask !== 0 ? F_HAS_NACK : 0);
   if (nackMask !== 0) buf[off++] = nackMask;
-  off = writeFieldBytes(buf, off, f0Mask, f0);
+  off = writeRawFields(buf, off, f0Mask, pb, plx, ply, pcx, pcy);
 
   for (let i = 1; i < count;) {
     const f = packet.frames[i]!;
-    const xorMask = computeXorMask(f, pb, plx, ply, pcx, pcy);
+    const fb = f.buttons & 0xffff,
+      flx = clampAxis(f.lx),
+      fly = clampAxis(f.ly),
+      fcx = clampAxis(f.cx),
+      fcy = clampAxis(f.cy);
+    const xorMask = computeRawMask(fb, flx, fly, fcx, fcy, pb, plx, ply, pcx, pcy);
     if (xorMask === 0) {
       let runLen = 1;
-      while (i + runLen < count && computeXorMask(packet.frames[i + runLen]!, pb, plx, ply, pcx, pcy) === 0) {
+      for (let j = i + 1; j < count; j += 1) {
+        const nf = packet.frames[j]!;
+        if (
+          computeRawMask(
+            nf.buttons & 0xffff,
+            clampAxis(nf.lx),
+            clampAxis(nf.ly),
+            clampAxis(nf.cx),
+            clampAxis(nf.cy),
+            pb,
+            plx,
+            ply,
+            pcx,
+            pcy,
+          ) !== 0
+        )
+          break;
         runLen += 1;
       }
       buf[off++] = RLE_FLAG | runLen;
@@ -247,18 +291,16 @@ export function encodeInputPacket(packet: InputPacket, opts?: EncodeInputPacketO
       continue;
     }
     buf[off++] = xorMask;
-    off = writeFieldBytes(buf, off, xorMask, f);
-    [pb, plx, ply, pcx, pcy] = [f.buttons & 0xffff, clampAxis(f.lx), clampAxis(f.ly), clampAxis(f.cx), clampAxis(f.cy)];
+    off = writeRawFields(buf, off, xorMask, fb, flx, fly, fcx, fcy);
+    pb = fb;
+    plx = flx;
+    ply = fly;
+    pcx = fcx;
+    pcy = fcy;
     i += 1;
   }
 
   return buf.slice(0, off);
-}
-
-function popCount6(mask: number): number {
-  let c = 0;
-  for (let bit = 0; bit < 6; bit += 1) if ((mask & (1 << bit)) !== 0) c += 1;
-  return c;
 }
 
 function buildInput(buttons: number, lx: number, ly: number, cx: number, cy: number): N64Input {
@@ -298,23 +340,23 @@ function finalizePacket(
   frames: readonly N64Input[],
   nackMask = 0,
 ): DecodeResult {
-  const resolved = resolveAnchor(ctx, slot, attemptTag4, lowBits, bits, ext);
+  let attemptId: number, startFrame: number, ackOut: number;
+  if (ext !== null) {
+    attemptId = ext.attemptId;
+    startFrame = ext.startFrame;
+    ackOut =
+      ext.ackFrame !== null ? ext.ackFrame : ackIsMinusOne ? -1 : startFrame >= ackDelta ? startFrame - ackDelta : -1;
+  } else {
+    const anchored = ctx?.anchors[slot]?.get(attemptTag4);
+    attemptId = anchored ? anchored.attemptId : attemptTag4;
+    startFrame = anchored ? reconstructRollover(anchored.lastStartFrame, lowBits, bits) : lowBits;
+    ackOut = ackIsMinusOne ? -1 : startFrame >= ackDelta ? startFrame - ackDelta : -1;
+  }
   const filterMatch =
-    (filter?.expectedAttemptId === undefined || resolved.attemptId === filter.expectedAttemptId) &&
+    (filter?.expectedAttemptId === undefined || attemptId === filter.expectedAttemptId) &&
     (filter?.expectedResyncGen === undefined || resyncGen === filter.expectedResyncGen);
-  if (filterMatch) commitAnchor(ctx, slot, attemptTag4, resolved.attemptId, resolved.startFrame);
-  const ackOut =
-    resolved.ackFrame !== null
-      ? resolved.ackFrame
-      : ackIsMinusOne
-        ? -1
-        : resolved.startFrame >= ackDelta
-          ? resolved.startFrame - ackDelta
-          : -1;
-  return {
-    ok: true,
-    packet: makePacket(resolved.attemptId, slot, resolved.startFrame, ackOut, frames, resyncGen, nackMask),
-  };
+  if (filterMatch) commitAnchor(ctx, slot, attemptTag4, attemptId, startFrame);
+  return { ok: true, packet: makePacket(attemptId, slot, startFrame, ackOut, frames, resyncGen, nackMask) };
 }
 
 export function decodeInputPacket(
@@ -325,7 +367,8 @@ export function decodeInputPacket(
   const len = bytes.byteLength;
   if (len < SHORT_NEUTRAL_BYTES) return { ok: false, code: 'truncated_header' };
 
-  const [b0, b1] = [bytes[0]!, bytes[1]!];
+  const b0 = bytes[0]!;
+  const b1 = bytes[1]!;
   if (b0 === ((INPUT_PACKET_MAGIC >>> 8) & 0xff) && b1 === (INPUT_PACKET_MAGIC & 0xff)) {
     return { ok: false, code: 'unsupported_version' };
   }
@@ -337,32 +380,34 @@ export function decodeInputPacket(
   const resyncGen = (b0 >>> 1) & 0x03;
 
   if ((b0 & 0x01) !== 0) {
-    const frames: N64Input[] = [];
-    if (len === SHORT_NEUTRAL_BYTES) {
-      frames.push(NEUTRAL_INPUT);
-    } else {
+    let frames: readonly N64Input[];
+    if (len === SHORT_NEUTRAL_BYTES) frames = NEUTRAL_FRAMES;
+    else {
       const b3 = bytes[3]!;
-      const [sameAsPrev, hasFrame1, mask0] = [(b3 & 0x80) !== 0, (b3 & 0x40) !== 0, b3 & 0x3f];
+      const sameAsPrev = (b3 & 0x80) !== 0;
+      const hasFrame1 = (b3 & 0x40) !== 0;
+      const mask0 = b3 & 0x3f;
       if (!hasFrame1 && sameAsPrev) return { ok: false, code: 'rle_overflow' };
       if (!hasFrame1 && mask0 === 0) return { ok: false, code: 'trailing_bytes' };
-      if (4 + popCount6(mask0) > len) return { ok: false, code: 'truncated_body' };
+      if (4 + POPCOUNT6[mask0]! > len) return { ok: false, code: 'truncated_body' };
       readMaskedFields(bytes, 4, mask0, NEUTRAL_INPUT);
-      const [p0, f0] = [READ_STATE[0]!, stateToInput()];
-      frames.push(f0);
-      if (hasFrame1) {
-        if (sameAsPrev) {
-          if (p0 < len) return { ok: false, code: 'trailing_bytes' };
-          frames.push(f0);
-        } else {
-          if (p0 >= len) return { ok: false, code: 'truncated_body' };
-          const xorMask = bytes[p0]!;
-          if (xorMask === 0 || (xorMask & 0xc0) !== 0) return { ok: false, code: 'bad_magic' };
-          if (p0 + 1 + popCount6(xorMask) > len) return { ok: false, code: 'truncated_body' };
-          readMaskedFields(bytes, p0 + 1, xorMask, f0);
-          if (READ_STATE[0]! < len) return { ok: false, code: 'trailing_bytes' };
-          frames.push(stateToInput());
-        }
-      } else if (p0 < len) return { ok: false, code: 'trailing_bytes' };
+      const p0 = READ_STATE[0]!;
+      const f0 = stateToInput();
+      if (!hasFrame1) {
+        if (p0 < len) return { ok: false, code: 'trailing_bytes' };
+        frames = [f0];
+      } else if (sameAsPrev) {
+        if (p0 < len) return { ok: false, code: 'trailing_bytes' };
+        frames = [f0, f0];
+      } else {
+        if (p0 >= len) return { ok: false, code: 'truncated_body' };
+        const xorMask = bytes[p0]!;
+        if (xorMask === 0 || (xorMask & 0xc0) !== 0) return { ok: false, code: 'bad_magic' };
+        if (p0 + 1 + POPCOUNT6[xorMask]! > len) return { ok: false, code: 'truncated_body' };
+        readMaskedFields(bytes, p0 + 1, xorMask, f0);
+        if (READ_STATE[0]! < len) return { ok: false, code: 'trailing_bytes' };
+        frames = [f0, stateToInput()];
+      }
     }
     return finalizePacket(
       ctx,
@@ -412,7 +457,7 @@ export function decodeInputPacket(
     if (off >= len) return { ok: false, code: 'truncated_body' };
     nackMask = bytes[off++]!;
   }
-  if (off + popCount6(f0Mask) > len) return { ok: false, code: 'truncated_body' };
+  if (off + POPCOUNT6[f0Mask]! > len) return { ok: false, code: 'truncated_body' };
 
   readMaskedFields(bytes, off, f0Mask, NEUTRAL_INPUT);
   off = READ_STATE[0]!;
@@ -428,7 +473,7 @@ export function decodeInputPacket(
       for (let i = 0; i < runLen; i += 1) frames.push(curFrame);
       continue;
     }
-    if (off + popCount6(tag) > len) return { ok: false, code: 'truncated_body' };
+    if (off + POPCOUNT6[tag]! > len) return { ok: false, code: 'truncated_body' };
     readMaskedFields(bytes, off, tag, curFrame);
     off = READ_STATE[0]!;
     curFrame = stateToInput();

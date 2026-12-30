@@ -15,6 +15,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
+from tools.training.champion_gate import AdaptiveSweepState
 from tools.training.dataset import (
     MIN_REAL_HELDOUT,
     MAX_SYNTH_MATCHES,
@@ -182,8 +183,11 @@ class EpsilonParetoArchive:
         return [*feas, *infeas]
 
 
-def default_rung0_grid() -> list[PredictorConfig]:
+def default_rung0_grid(adaptive_state: AdaptiveSweepState | None = None) -> list[PredictorConfig]:
     """Build 18 diverse Rung-0 configurations spanning lr, wrong_alpha, l2_reg, s2, and seed."""
+    min_wa = adaptive_state.min_wrong_alpha if adaptive_state else 0.0
+    min_l2 = adaptive_state.min_l2_reg if adaptive_state else 0.0
+    seed_off = adaptive_state.seed_offset if adaptive_state else 0
     grid = [
         (0.015, 2.5, 1e-4, 32.0, 0x51A5464),
         (0.015, 4.0, 1e-4, 32.0, 0x9E3779B9),
@@ -208,14 +212,14 @@ def default_rung0_grid() -> list[PredictorConfig]:
         PredictorConfig(
             epochs=8,
             lr=lr,
-            wrong_alpha=wa,
-            l2_reg=l2,
+            wrong_alpha=max(wa, min_wa),
+            l2_reg=max(l2, min_l2),
             s1=1024.0,
             s2=s2,
             train_fraction=0.25,
             ste_epochs=0,
             rl_bias_shift=0,
-            seed=seed,
+            seed=(seed + seed_off) & 0xFFFFFFFF,
         )
         for lr, wa, l2, s2, seed in grid
     ]
@@ -286,10 +290,13 @@ def run_multifidelity_pareto_sweep(
     rung1_top_k: int = 6,
     rung2_top_k: int = 3,
     bias_shifts: tuple[int, ...] = (-32, 0, 32, 64),
+    adaptive_state: AdaptiveSweepState | None = None,
     mutant_ignore_adversarial_gate: bool = False,
 ) -> tuple[ParetoCandidate | None, dict[str, Any]]:
     """Run 3-rung Successive Halving + STE quantization polish + 1D RL-bias polish with an epsilon-Pareto archive."""
-    configs0 = rung0_configs if rung0_configs is not None else default_rung0_grid()
+    configs0 = rung0_configs if rung0_configs is not None else default_rung0_grid(adaptive_state)
+    max_shift = adaptive_state.max_rl_bias_shift if adaptive_state else 128
+    active_shifts = tuple(s for s in bias_shifts if abs(s) <= max_shift)
     rung_stats: list[dict[str, Any]] = []
 
     # Rung 0: cheap screening across full hyperparameter grid
@@ -351,7 +358,7 @@ def run_multifidelity_pareto_sweep(
         rung2_scored.append(base_cand)
         final_archive.add(base_cand)
 
-        for shift in bias_shifts:
+        for shift in active_shifts:
             if shift == 0:
                 continue
             shifted_cfg = PredictorConfig(
@@ -426,6 +433,7 @@ def sweep_with_compiled_trainer(
     synth_matches: int = MAX_SYNTH_MATCHES,
     real_weight: int = 1,
     verify_only: bool = False,
+    adaptive_state: AdaptiveSweepState | None = None,
 ) -> tuple[ParetoCandidate | None, dict[str, Any]]:
     """Compile the C11 trainer once inside a TemporaryDirectory and execute the full 3-rung Pareto sweep."""
     with tempfile.TemporaryDirectory(prefix="kn_v2_pareto_sweep_") as tmp:
@@ -468,4 +476,5 @@ def sweep_with_compiled_trainer(
             gate_fn=gate_fn,
             heldout_matches=heldout_matches,
             verify_only=verify_only,
+            adaptive_state=adaptive_state,
         )

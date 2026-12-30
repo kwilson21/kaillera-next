@@ -250,12 +250,21 @@ def join_krec_to_replay_match(
 
 
 def load_v2_dataset_bundle(
-    dataset_dir: Path, max_matches: int = 40, *, require_replay_metadata: bool = True
+    dataset_dir: Path,
+    max_matches: int = 40,
+    *,
+    require_replay_metadata: bool = True,
+    game_weights: dict[str, float] | None = None,
 ) -> tuple[list[RealRecord], list[RealRecord], list[JoinedReplayMatch], int]:
     """Load consented v2 `.krec` and grouped manifest chunks with trusted contributor & multiplayer metadata."""
     from tools.training.dataset_loader import load_v2_dataset_bundle as _impl
 
-    return _impl(dataset_dir, max_matches=max_matches, require_replay_metadata=require_replay_metadata)
+    return _impl(
+        dataset_dir,
+        max_matches=max_matches,
+        require_replay_metadata=require_replay_metadata,
+        game_weights=game_weights,
+    )
 
 
 def load_v2_dataset_dir(dataset_dir: Path, max_matches: int = 40) -> tuple[list[RealRecord], list[RealRecord], int]:
