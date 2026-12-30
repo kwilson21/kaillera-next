@@ -122,28 +122,8 @@ const allCellKeys = new Set<string>();
 let passed = 0;
 let failure: DstWorkerFailure | null = null;
 
-// Phase 1: Uniform sweep (pure function of index — core-count independent).
+// Phase 1 (LPT): Fixed deterministic MAP-Elites islands first (schedule- and core-count-independent).
 while (Atomics.load(shared, 1) === 0) {
-  const start = Atomics.add(shared, 0, job.batchSize);
-  if (start >= job.uniformEndIdx) break;
-  const end = Math.min(job.uniformEndIdx, start + job.batchSize);
-  for (let i = start; i < end; i += 1) {
-    if (Atomics.load(shared, 1) !== 0) break;
-    const scenario = job.scenarios[i % job.scenarios.length]!;
-    const seed = job.baseSeed + i;
-    const res = runDstMatch(seed, scenario, { frames: job.frames });
-    if (!res.ok) {
-      Atomics.store(shared, 1, 1);
-      failure = { seed, scenario, reason: res.reason };
-      break;
-    }
-    passed += 1;
-  }
-  if (failure) break;
-}
-
-// Phase 2: Fixed deterministic MAP-Elites islands (schedule- and core-count-independent).
-while (!failure && Atomics.load(shared, 1) === 0) {
   const islandId = Atomics.add(shared, 2, 1);
   if (islandId >= job.totalIslands) break;
   const islandSeedBase = job.baseSeed + job.uniformEndIdx + islandId * job.matchesPerIsland;
@@ -177,6 +157,26 @@ while (!failure && Atomics.load(shared, 1) === 0) {
     passed += 1;
   }
   for (const key of archive.cellKeyList()) allCellKeys.add(key);
+}
+
+// Phase 2 (LPT backfill): Uniform sweep (pure function of index — core-count independent).
+while (!failure && Atomics.load(shared, 1) === 0) {
+  const start = Atomics.add(shared, 0, job.batchSize);
+  if (start >= job.uniformEndIdx) break;
+  const end = Math.min(job.uniformEndIdx, start + job.batchSize);
+  for (let i = start; i < end; i += 1) {
+    if (Atomics.load(shared, 1) !== 0) break;
+    const scenario = job.scenarios[i % job.scenarios.length]!;
+    const seed = job.baseSeed + i;
+    const res = runDstMatch(seed, scenario, { frames: job.frames });
+    if (!res.ok) {
+      Atomics.store(shared, 1, 1);
+      failure = { seed, scenario, reason: res.reason };
+      break;
+    }
+    passed += 1;
+  }
+  if (failure) break;
 }
 
 parentPort?.postMessage({ passed, failure, cellKeys: [...allCellKeys] });

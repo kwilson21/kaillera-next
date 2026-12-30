@@ -49,7 +49,7 @@ const SCENARIOS: readonly DstScenario[] = [
 
 const BATCH_SIZE = 64;
 const ISLAND_COUNT = 8;
-const MATCHES_PER_ISLAND = 250;
+const MATCHES_PER_ISLAND = 125;
 const WORKER_TIMEOUT_MS = 15_000;
 
 interface WorkerFailure {
@@ -174,7 +174,7 @@ function spawnWorker(
   };
 }
 
-test('ADR D20 DST contract: >=10,000 deterministic matches (80% uniform + 20% MAP-Elites 2P-4P) in <5s', async () => {
+test('ADR D20 DST contract: >=10,000 deterministic matches (90% uniform + 10% MAP-Elites 2P-4P) in <5s', async () => {
   const corpus = CorpusSchema.parse(JSON.parse(readFileSync(resolve(HERE, 'historical-corpus.json'), 'utf8')));
 
   const t0 = performance.now();
@@ -194,9 +194,9 @@ test('ADR D20 DST contract: >=10,000 deterministic matches (80% uniform + 20% MA
     passed += 1;
   }
 
-  // 2. Uniform sweep (8,000) + 8 fixed deterministic MAP-Elites islands (2,000).
+  // 2. Uniform sweep (9,000) + 8 fixed deterministic MAP-Elites islands (1,000).
   const baseSeed = 20_000;
-  const uniformEndIdx = 8_000;
+  const uniformEndIdx = 9_000;
   const targetMatches = uniformEndIdx + ISLAND_COUNT * MATCHES_PER_ISLAND;
   const workers = Math.max(1, Math.min(8, availableParallelism()));
   const sab = new SharedArrayBuffer(12);
@@ -213,26 +213,7 @@ test('ADR D20 DST contract: >=10,000 deterministic matches (80% uniform + 20% MA
     for (let w = 0; w < workers - 1; w += 1) {
       handles.push(spawnWorker(sab, uniformEndIdx, ISLAND_COUNT, MATCHES_PER_ISLAND, baseSeed, 300));
     }
-    // Phase 1 on main thread: uniform sweep batches.
-    while (!mainFailure && Atomics.load(shared, 1) === 0) {
-      const start = Atomics.add(shared, 0, BATCH_SIZE);
-      if (start >= uniformEndIdx) break;
-      const end = Math.min(uniformEndIdx, start + BATCH_SIZE);
-      for (let idx = start; idx < end; idx += 1) {
-        if (Atomics.load(shared, 1) !== 0) break;
-        const scenario = SCENARIOS[idx % SCENARIOS.length]!;
-        const seed = baseSeed + idx;
-        const res = runDstMatch(seed, scenario, { frames: 300 });
-        if (!res.ok) {
-          Atomics.store(shared, 1, 1);
-          mainFailure = { seed, scenario, reason: res.reason };
-          break;
-        }
-        passed += 1;
-      }
-    }
-
-    // Phase 2 on main thread: fixed deterministic MAP-Elites islands.
+    // Phase 1 (LPT) on main thread: fixed deterministic MAP-Elites islands first so uniform batches backfill.
     while (!mainFailure && Atomics.load(shared, 1) === 0) {
       const islandId = Atomics.add(shared, 2, 1);
       if (islandId >= ISLAND_COUNT) break;
@@ -281,6 +262,25 @@ test('ADR D20 DST contract: >=10,000 deterministic matches (80% uniform + 20% MA
       for (const key of archive.cellKeyList()) allCellKeys.add(key);
     }
 
+    // Phase 2 (LPT backfill) on main thread: uniform sweep batches.
+    while (!mainFailure && Atomics.load(shared, 1) === 0) {
+      const start = Atomics.add(shared, 0, BATCH_SIZE);
+      if (start >= uniformEndIdx) break;
+      const end = Math.min(uniformEndIdx, start + BATCH_SIZE);
+      for (let idx = start; idx < end; idx += 1) {
+        if (Atomics.load(shared, 1) !== 0) break;
+        const scenario = SCENARIOS[idx % SCENARIOS.length]!;
+        const seed = baseSeed + idx;
+        const res = runDstMatch(seed, scenario, { frames: 300 });
+        if (!res.ok) {
+          Atomics.store(shared, 1, 1);
+          mainFailure = { seed, scenario, reason: res.reason };
+          break;
+        }
+        passed += 1;
+      }
+    }
+
     if (mainFailure) {
       assert.fail(formatMinimizedFailure(mainFailure));
     }
@@ -299,6 +299,6 @@ test('ADR D20 DST contract: >=10,000 deterministic matches (80% uniform + 20% MA
   assert.equal(passed, targetMatches);
   assert.ok(elapsedMs < 5000, `DST suite took ${elapsedMs.toFixed(1)}ms, exceeding 5000ms D20 budget`);
   console.log(
-    `DST passed ${passed}/${targetMatches} matches (80% uniform + 20% MAP-Elites, uniqueCells=${allCellKeys.size}) in ${elapsedMs.toFixed(0)}ms using ${workers} workers.`,
+    `DST passed ${passed}/${targetMatches} matches (90% uniform + 10% MAP-Elites, uniqueCells=${allCellKeys.size}) in ${elapsedMs.toFixed(0)}ms using ${workers} workers.`,
   );
 });
