@@ -173,9 +173,42 @@ def load_adaptive_state(path: Path) -> AdaptiveSweepState:
     )
 
 
+def _format_oxfmt_json(data: dict[str, Any], *, print_width: int = 120) -> str:
+    """Serialize flat JSON dicts with oxfmt-compatible short-array packing."""
+    lines = ["{"]
+    items = list(data.items())
+    for idx, (key, value) in enumerate(items):
+        comma = "," if idx < len(items) - 1 else ""
+        key_json = json.dumps(key)
+        if isinstance(value, list):
+            inline = f"  {key_json}: {json.dumps(value)}{comma}"
+            if len(inline) <= print_width:
+                lines.append(inline)
+            else:
+                lines.append(f"  {key_json}: [")
+                for e_idx, elem in enumerate(value):
+                    e_comma = "," if e_idx < len(value) - 1 else ""
+                    lines.append(f"    {json.dumps(elem)}{e_comma}")
+                lines.append(f"  ]{comma}")
+        elif isinstance(value, dict):
+            if not value:
+                lines.append(f"  {key_json}: {{}}{comma}")
+            else:
+                lines.append(f"  {key_json}: {{")
+                n_items = list(value.items())
+                for n_idx, (nk, nv) in enumerate(n_items):
+                    n_comma = "," if n_idx < len(n_items) - 1 else ""
+                    lines.append(f"    {json.dumps(nk)}: {json.dumps(nv)}{n_comma}")
+                lines.append(f"  }}{comma}")
+        else:
+            lines.append(f"  {key_json}: {json.dumps(value)}{comma}")
+    lines.append("}")
+    return "\n".join(lines) + "\n"
+
+
 def save_adaptive_state(path: Path, state: AdaptiveSweepState) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(state.to_dict(), indent=2) + "\n", encoding="utf-8")
+    path.write_text(_format_oxfmt_json(state.to_dict()), encoding="utf-8")
 
 
 def decode_weights_from_artifact(artifact: dict[str, Any]) -> tuple[list[int], str]:
