@@ -551,7 +551,19 @@ test(
             await page.evaluate(measureOpenDialog, 'host-leave-dialog'),
             `${spec.name} #host-leave-dialog`,
           );
+          const leaveClosed = page.evaluate(
+            () =>
+              new Promise((resolve) => {
+                const dlg = document.getElementById('host-leave-dialog');
+                if (!dlg || !dlg.open) {
+                  setTimeout(resolve, 0);
+                  return;
+                }
+                dlg.addEventListener('close', () => setTimeout(resolve, 0), { once: true });
+              }),
+          );
           await page.locator('#host-leave-dialog button[type="submit"]').click();
+          await leaveClosed;
 
           await page.evaluate(() => {
             const dlg = document.getElementById('host-return-dialog');

@@ -130,12 +130,22 @@ if (emitV2Metafile && metafilePath) {
   const resolvedMeta = resolve(root, metafilePath);
   const rootReal = realpathSync(root);
   const tmpReal = realpathSync(tmpdir());
+  const runnerTemp = process.env.RUNNER_TEMP?.trim();
+  const runnerTempReal = runnerTemp && existsSync(runnerTemp) ? realpathSync(runnerTemp) : null;
+  const validRunnerTemp = runnerTemp && runnerTempReal && resolve(runnerTempReal, '..') !== runnerTempReal;
   const allowedReal = [
     rootReal,
     tmpReal,
     ...(process.platform !== 'win32' && existsSync('/tmp') ? [realpathSync('/tmp')] : []),
+    ...(validRunnerTemp ? [runnerTempReal] : []),
   ];
-  const allowedLexical = [root, tmpdir(), ...(process.platform !== 'win32' ? ['/tmp'] : []), ...allowedReal];
+  const allowedLexical = [
+    root,
+    tmpdir(),
+    ...(process.platform !== 'win32' ? ['/tmp'] : []),
+    ...(validRunnerTemp ? [resolve(runnerTemp)] : []),
+    ...allowedReal,
+  ];
   const parentDir = resolve(resolvedMeta, '..');
   const inside = (base, target) => target === base || target.startsWith(`${base}${sep}`);
   if (!allowedLexical.some((b) => inside(b, resolvedMeta))) {

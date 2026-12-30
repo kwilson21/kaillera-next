@@ -254,12 +254,22 @@ function parseCli(argv: readonly string[]): void {
     const resolved = resolve(ROOT, outPath);
     const rootReal = realpathSync(ROOT);
     const tmpReal = realpathSync(tmpdir());
+    const runnerTemp = process.env.RUNNER_TEMP?.trim();
+    const runnerTempReal = runnerTemp && existsSync(runnerTemp) ? realpathSync(runnerTemp) : null;
+    const validRunnerTemp = runnerTemp && runnerTempReal && dirname(runnerTempReal) !== runnerTempReal;
     const allowedReal = [
       rootReal,
       tmpReal,
       ...(process.platform !== 'win32' && existsSync('/tmp') ? [realpathSync('/tmp')] : []),
+      ...(validRunnerTemp ? [runnerTempReal] : []),
     ];
-    const allowedLexical = [ROOT, tmpdir(), ...(process.platform !== 'win32' ? ['/tmp'] : []), ...allowedReal];
+    const allowedLexical = [
+      ROOT,
+      tmpdir(),
+      ...(process.platform !== 'win32' ? ['/tmp'] : []),
+      ...(validRunnerTemp ? [resolve(runnerTemp)] : []),
+      ...allowedReal,
+    ];
     const inside = (base: string, target: string): boolean => target === base || target.startsWith(`${base}${sep}`);
     if (!allowedLexical.some((b) => inside(b, resolved))) {
       throw new Error(`Refusing --write outside workspace or tmpdir: ${resolved}`);
