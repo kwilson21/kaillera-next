@@ -243,12 +243,30 @@ def main(
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
     parser.add_argument("--verify-only", action="store_true")
     parser.add_argument("--single-run", action="store_true", help="Bypass the 3-rung Pareto sweep and run a single baseline training pass")
+    parser.add_argument("--champion", type=Path, default=None, help="Committed Champion model JSON for paired promotion gating")
+    parser.add_argument("--adaptive-state", type=Path, default=None, help="Persistent Group-DRO & adaptive sweep bounds JSON")
+    parser.add_argument("--decision-out", type=Path, default=None, help="Write Champion-vs-Challenger JSON decision report here")
     parser.add_argument("--insecure", action="store_true")
     args = parser.parse_args(argv)
 
+    from tools.training.champion_gate import (
+        AdaptiveSweepState,
+        decode_weights_from_artifact,
+        evaluate_champion_vs_challenger,
+        load_adaptive_state,
+        save_adaptive_state,
+        update_adaptive_state,
+    )
+
+    adaptive_state = load_adaptive_state(args.adaptive_state) if args.adaptive_state else AdaptiveSweepState()
     heldout_matches: list[JoinedReplayMatch]
     real_train, real_test, heldout_matches, real_matches = (
-        load_v2_dataset_bundle(args.dataset_dir, max_matches=args.max_matches, require_replay_metadata=not args.verify_only)
+        load_v2_dataset_bundle(
+            args.dataset_dir,
+            max_matches=args.max_matches,
+            require_replay_metadata=not args.verify_only,
+            game_weights=adaptive_state.game_weights,
+        )
         if args.dataset_dir
         else ([], [], [], 0)
     )
@@ -281,6 +299,7 @@ def main(
             synth_matches=synth_matches,
             real_weight=real_weight,
             verify_only=args.verify_only,
+            adaptive_state=adaptive_state,
         )
         if winner is None:
             print("[FAIL] Multi-fidelity Pareto sweep found no feasible qualified candidate", file=sys.stderr)
@@ -319,6 +338,40 @@ def main(
         verification["pareto_sweep"] = {
             k: v for k, v in pareto_summary.items() if k != "offline_qualification"
         }
+
+    champion_decision = "PROMOTE_CHALLENGER"
+    if args.champion is not None and args.champion.exists():
+        champ_art = json.loads(args.champion.read_text(encoding="utf-8"))
+        champ_weights, champ_sha = decode_weights_from_artifact(champ_art)
+        report = evaluate_champion_vs_challenger(
+            champ_weights,
+            result["weights"],
+            champion_sha256=champ_sha,
+            challenger_sha256=sha256,
+            heldout_matches=heldout_matches or None,
+        )
+        champion_decision = report.decision
+        print(report.format_markdown_summary(), file=sys.stderr)
+        if args.decision_out is not None:
+            args.decision_out.parent.mkdir(parents=True, exist_ok=True)
+            args.decision_out.write_text(json.dumps(report.to_dict(), indent=2) + "\n", encoding="utf-8")
+        if args.adaptive_state is not None and report.decision != "CODE_FAILURE":
+            save_adaptive_state(
+                args.adaptive_state,
+                update_adaptive_state(adaptive_state, report, dataset_matches=real_matches),
+            )
+        if report.decision == "CODE_FAILURE":
+            return 1
+        if report.decision == "KEEP_CHAMPION":
+            print("[ok] keeping committed Champion weights (Challenger did not clear paired gate)", file=sys.stderr)
+            return 0
+    elif args.decision_out is not None:
+        args.decision_out.parent.mkdir(parents=True, exist_ok=True)
+        args.decision_out.write_text(
+            json.dumps({"decision": champion_decision, "challenger_sha256": sha256}, indent=2) + "\n",
+            encoding="utf-8",
+        )
+
     artifact = {
         "schema_version": 1,
         "weights_count": NEURAL_WORDS,
