@@ -176,6 +176,20 @@ class ChampionGateTests(unittest.TestCase):
             p = Path(tmp) / "state.json"
             save_adaptive_state(p, s_win)
             self.assertEqual(load_adaptive_state(p), s_win)
+            self.assertIn('"last_failure_modes": []', p.read_text(encoding="utf-8"))
+
+            multi = AdaptiveSweepState(
+                last_decision="KEEP_CHAMPION",
+                consecutive_rejections=1,
+                seed_offset=17,
+                game_weights={"smash-remix": 0.9941, "ssb64": 1.0059},
+                last_failure_modes=("NO_IMPROVEMENT", "PER_GAME_REGRESSION"),
+            )
+            save_adaptive_state(p, multi)
+            raw_multi = p.read_text(encoding="utf-8")
+            self.assertIn('"last_failure_modes": ["NO_IMPROVEMENT", "PER_GAME_REGRESSION"]', raw_multi)
+            self.assertEqual(load_adaptive_state(p), multi)
+
             p.write_text('{"version": 1, "game_weights": {"ssb64": 99.0}}', encoding="utf-8")
             with self.assertRaises(ValueError):
                 load_adaptive_state(p)
