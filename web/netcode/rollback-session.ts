@@ -17,13 +17,7 @@ import type {
 import type { TransportAdapter } from './transport-iface.ts';
 export type * from './rollback-types.ts';
 
-/**
- * DOM-free Rollback Netcode Coordinator (ADR v3.1 D7, D13, D14, D18).
- * - Fixed delay per attempt
- * - 12-slot full-copy snapshot ring
- * - Exact stick matching (zero tolerance)
- * - No mid-match auto-resync (emits non-blocking DesyncNotice + opt-in manual resync)
- */
+/** DOM-free Rollback Netcode Coordinator (ADR v3.1 D7/D13/D14/D18): fixed delay, 12-slot ring, exact match, no auto-resync. */
 export class RollbackSession {
   readonly attemptId: number;
   readonly localSlot: number;
@@ -99,16 +93,16 @@ export class RollbackSession {
     this.unsubControl = this.transport.onControl((fromSlot, msg) => this.handleControlMessage(fromSlot, msg));
   }
 
-  /**
-   * D18 Unified Admission Install: loads confirmed snapshot + contiguous tail + seeded applied_tag_frame
-   * strictly BEFORE resuming live stepping.
-   */
+  /** D18 Unified Admission Install: load snapshot + tail + applied_tag_frame strictly before live stepping. */
   installAdmission(bundle: AdmissionBundle): boolean {
     if (bundle.attemptId !== this.attemptId || bundle.delay !== this.delay) return false;
     const check = validateAdmissionBundle(bundle, this.core.coreBuildId);
     if (!check.ok) return false;
 
     this.snapshots.clear();
+    for (const f of this.confirmedHashes.keys()) if (f >= bundle.snapshotFrame) this.confirmedHashes.delete(f);
+    for (const f of this.publishedHashFrames) if (f >= bundle.snapshotFrame) this.publishedHashFrames.delete(f);
+    this.lastPredicted.fill(NEUTRAL_INPUT);
     this.wire.resetDecodeContext();
     this.ggpo.reset();
     this.pendingRollbackFrame = null;

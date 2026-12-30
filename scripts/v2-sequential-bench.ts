@@ -83,6 +83,37 @@ function sampleVariance(xs: readonly number[], mean: number): number {
  * Anytime-valid normal-mixture sequential probability ratio test (mSPRT) confidence sequence
  * over paired per-seed deltas, adjusted across M metrics via Bonferroni/Holm floor.
  */
+function mkMsprtResult(
+  metric: string,
+  decision: MsprtDecision,
+  samples: number,
+  margin: number,
+  adjustedAlpha: number,
+  reason: string | null,
+  meanDelta = 0,
+): MsprtResult {
+  const lo =
+    decision === 'reject-regression'
+      ? Number.POSITIVE_INFINITY
+      : decision === 'continue'
+        ? Number.NEGATIVE_INFINITY
+        : 0;
+  const hi = decision === 'reject-regression' || decision === 'continue' ? Number.POSITIVE_INFINITY : 0;
+  const hw = decision === 'continue' ? Number.POSITIVE_INFINITY : 0;
+  return {
+    metric,
+    decision,
+    samples,
+    meanDelta,
+    margin,
+    lowerBound: lo,
+    upperBound: hi,
+    halfWidth: hw,
+    adjustedAlpha,
+    reason,
+  };
+}
+
 export function evaluatePairedMsprt(
   spec: MetricBoundSpec,
   pairs: readonly PairedSample[],
@@ -106,81 +137,52 @@ export function evaluatePairedMsprt(
     };
   }
   if (options.tau !== undefined && (!Number.isFinite(options.tau) || options.tau <= 0)) {
-    return {
-      metric: spec.metric,
-      decision: 'invalid',
-      samples: pairs.length,
-      meanDelta: 0,
-      margin: spec.absFloor,
-      lowerBound: 0,
-      upperBound: 0,
-      halfWidth: 0,
-      adjustedAlpha: alpha / metricCount,
-      reason: `Invalid tau=${options.tau}; must be positive and finite`,
-    };
+    return mkMsprtResult(
+      spec.metric,
+      'invalid',
+      pairs.length,
+      spec.absFloor,
+      alpha / metricCount,
+      `Invalid tau=${options.tau}; must be positive and finite`,
+    );
   }
   const adjustedAlpha = options.mutantSkipMultipleTestingAdjustment ? alpha : alpha / metricCount;
 
   for (const p of pairs) {
     if (!Number.isFinite(p.baselineValue) || !Number.isFinite(p.candidateValue)) {
-      return {
-        metric: spec.metric,
-        decision: 'invalid',
-        samples: pairs.length,
-        meanDelta: 0,
-        margin: spec.absFloor,
-        lowerBound: 0,
-        upperBound: 0,
-        halfWidth: 0,
+      return mkMsprtResult(
+        spec.metric,
+        'invalid',
+        pairs.length,
+        spec.absFloor,
         adjustedAlpha,
-        reason: `Non-finite metric value on seed ${p.seed}`,
-      };
+        `Non-finite metric value on seed ${p.seed}`,
+      );
     }
     if (p.failedRollbacks !== 0 || p.resyncs !== 0 || p.hashMismatches !== 0) {
-      return {
-        metric: spec.metric,
-        decision: 'reject-regression',
-        samples: pairs.length,
-        meanDelta: 0,
-        margin: spec.absFloor,
-        lowerBound: Number.POSITIVE_INFINITY,
-        upperBound: Number.POSITIVE_INFINITY,
-        halfWidth: 0,
+      return mkMsprtResult(
+        spec.metric,
+        'reject-regression',
+        pairs.length,
+        spec.absFloor,
         adjustedAlpha,
-        reason: `Hard gate failure on seed ${p.seed} (failedRollbacks=${p.failedRollbacks}, resyncs=${p.resyncs}, hashMismatches=${p.hashMismatches})`,
-      };
+        `Hard gate failure on seed ${p.seed} (failedRollbacks=${p.failedRollbacks}, resyncs=${p.resyncs}, hashMismatches=${p.hashMismatches})`,
+      );
     }
     if (!options.mutantAllowDelayMismatch && p.baselineDelayFrames !== p.candidateDelayFrames) {
-      return {
-        metric: spec.metric,
-        decision: 'invalid',
-        samples: pairs.length,
-        meanDelta: 0,
-        margin: spec.absFloor,
-        lowerBound: 0,
-        upperBound: 0,
-        halfWidth: 0,
+      return mkMsprtResult(
+        spec.metric,
+        'invalid',
+        pairs.length,
+        spec.absFloor,
         adjustedAlpha,
-        reason: `Delay mismatch on seed ${p.seed}: baseline=${p.baselineDelayFrames} vs candidate=${p.candidateDelayFrames}`,
-      };
+        `Delay mismatch on seed ${p.seed}: baseline=${p.baselineDelayFrames} vs candidate=${p.candidateDelayFrames}`,
+      );
     }
   }
 
   const n = pairs.length;
-  if (n === 0) {
-    return {
-      metric: spec.metric,
-      decision: 'continue',
-      samples: 0,
-      meanDelta: 0,
-      margin: spec.absFloor,
-      lowerBound: Number.NEGATIVE_INFINITY,
-      upperBound: Number.POSITIVE_INFINITY,
-      halfWidth: Number.POSITIVE_INFINITY,
-      adjustedAlpha,
-      reason: null,
-    };
-  }
+  if (n === 0) return mkMsprtResult(spec.metric, 'continue', 0, spec.absFloor, adjustedAlpha, null);
 
   const lowerDeltas: number[] = [];
   const upperDeltas: number[] = [];
@@ -192,15 +194,18 @@ export function evaluatePairedMsprt(
     if (options.isOverflowGapMetric && spec.direction === 1) {
       const [bMin, bMax] = overflowGapInterval(p.baselineValue);
       const [cMin, cMax] = overflowGapInterval(p.candidateValue);
-      const m = Math.max(spec.absFloor, spec.relFraction * Math.abs(bMin));
+      const mMin = Math.max(spec.absFloor, spec.relFraction * Math.abs(bMin));
+      const mMax = Math.max(spec.absFloor, spec.relFraction * Math.abs(bMax));
       const dLo = cMin - bMax;
       const dHi = cMax - bMin;
-      sumMargin += m;
+      const sLo = dLo - mMax;
+      const sHi = dHi - mMin;
+      sumMargin += 0.5 * (mMin + mMax);
       lowerDeltas.push(dLo);
       upperDeltas.push(dHi);
-      lowerSlacks.push(dLo - m);
-      upperSlacks.push(dHi - m);
-      const width = Math.max(0, dHi - dLo);
+      lowerSlacks.push(sLo);
+      upperSlacks.push(sHi);
+      const width = Math.max(0, sHi - sLo);
       sumIntervalVarBound += (width * width) / 4;
     } else {
       const m = Math.max(spec.absFloor, spec.relFraction * Math.abs(p.baselineValue));
@@ -221,18 +226,15 @@ export function evaluatePairedMsprt(
   const meanSlackHi = upperSlacks.reduce((acc, v) => acc + v, 0) / n;
 
   if (n < minSamples) {
-    return {
-      metric: spec.metric,
-      decision: 'continue',
-      samples: n,
-      meanDelta,
-      margin: avgMargin,
-      lowerBound: Number.NEGATIVE_INFINITY,
-      upperBound: Number.POSITIVE_INFINITY,
-      halfWidth: Number.POSITIVE_INFINITY,
+    return mkMsprtResult(
+      spec.metric,
+      'continue',
+      n,
+      avgMargin,
       adjustedAlpha,
-      reason: `Need at least ${minSamples} paired seeds before sequential stopping`,
-    };
+      `Need at least ${minSamples} paired seeds before sequential stopping`,
+      meanDelta,
+    );
   }
 
   const empVar = Math.max(sampleVariance(lowerSlacks, meanSlackLo), sampleVariance(upperSlacks, meanSlackHi));
@@ -347,62 +349,49 @@ export function compareBenchmarkFiles(
   }
   const base = BenchFileSchema.parse(JSON.parse(baselineJson));
   const cand = BenchFileSchema.parse(JSON.parse(candidateJson));
-  if (base.metrics.length === 0) {
+  if (base.metrics.length === 0) return { status: 'invalid', results: [] };
+  if (new Set(base.metrics.map((m) => m.metric)).size !== base.metrics.length)
     return { status: 'invalid', results: [] };
-  }
+  if (new Set(cand.metrics.map((m) => m.metric)).size !== cand.metrics.length)
+    return { status: 'invalid', results: [] };
   const candByMetric = new Map(cand.metrics.map((m) => [m.metric, m]));
   const metricCount = base.metrics.length;
   const results: MsprtResult[] = [];
+  const findDupSeed = (samples: readonly { readonly seed: number }[]): number | null => {
+    const seen = new Set<number>();
+    for (const s of samples) {
+      if (seen.has(s.seed)) return s.seed;
+      seen.add(s.seed);
+    }
+    return null;
+  };
 
   for (const bm of base.metrics) {
     const cm = candByMetric.get(bm.metric);
     if (!cm) {
-      results.push({
-        metric: bm.metric,
-        decision: 'invalid',
-        samples: 0,
-        meanDelta: 0,
-        margin: bm.absFloor,
-        lowerBound: 0,
-        upperBound: 0,
-        halfWidth: 0,
-        adjustedAlpha: alpha / metricCount,
-        reason: `Candidate missing required metric "${bm.metric}"`,
-      });
+      const msg = `Candidate missing required metric "${bm.metric}"`;
+      results.push(mkMsprtResult(bm.metric, 'invalid', 0, bm.absFloor, alpha / metricCount, msg));
       continue;
     }
-    const baseSeeds = new Set<number>();
-    const cBySeed = new Map<number, (typeof cm.samples)[number]>();
-    let dupSeed: number | null = null;
-    for (const s of cm.samples) {
-      if (cBySeed.has(s.seed)) {
-        dupSeed = s.seed;
-        break;
-      }
-      cBySeed.set(s.seed, s);
-    }
-    if (dupSeed === null) {
-      for (const s of bm.samples) {
-        if (baseSeeds.has(s.seed)) {
-          dupSeed = s.seed;
-          break;
-        }
-        baseSeeds.add(s.seed);
-      }
-    }
+    const dupSeed = findDupSeed(cm.samples) ?? findDupSeed(bm.samples);
     if (dupSeed !== null) {
-      results.push({
-        metric: bm.metric,
-        decision: 'invalid',
-        samples: 0,
-        meanDelta: 0,
-        margin: bm.absFloor,
-        lowerBound: 0,
-        upperBound: 0,
-        halfWidth: 0,
-        adjustedAlpha: alpha / metricCount,
-        reason: `Duplicate seed ${dupSeed} in metric "${bm.metric}"`,
-      });
+      const msg = `Duplicate seed ${dupSeed} in metric "${bm.metric}"`;
+      results.push(mkMsprtResult(bm.metric, 'invalid', 0, bm.absFloor, alpha / metricCount, msg));
+      continue;
+    }
+    const cBySeed = new Map(cm.samples.map((s) => [s.seed, s]));
+    const gateFail = cm.samples.find((s) => s.failedRollbacks !== 0 || s.resyncs !== 0 || s.hashMismatches !== 0);
+    if (gateFail) {
+      results.push(
+        mkMsprtResult(
+          bm.metric,
+          'reject-regression',
+          cm.samples.length,
+          bm.absFloor,
+          alpha / metricCount,
+          `Hard gate failure on seed ${gateFail.seed} (failedRollbacks=${gateFail.failedRollbacks}, resyncs=${gateFail.resyncs}, hashMismatches=${gateFail.hashMismatches})`,
+        ),
+      );
       continue;
     }
     const pairs: PairedSample[] = [];

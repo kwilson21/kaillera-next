@@ -268,11 +268,43 @@ export function runDstMatch(seed: number, scenario: DstScenario, opts: DstMatchO
             rollbacks: 0,
           };
         }
-        // Keep admitted guest in simulation and notify existing slots of the admitted slot (re-anchor if evicted).
+        // Keep admitted guest in simulation and notify existing slots of the admitted slot (re-anchor ONLY on genuine ring eviction).
         for (const existingSlot of activeSlots) {
           const existing = sessions[existingSlot];
           if (!existing) continue;
           if (!existing.admitRemoteSlot(targetSlot, bundle.admissionFrame)) {
+            const existingCore = cores[existingSlot];
+            const hostSess = sessions[0];
+            if (
+              existingSlot === 0 ||
+              !existingCore ||
+              !hostSess ||
+              existingCore.getFrame() - bundle.admissionFrame < 12 ||
+              existing.getRingSnapshot(bundle.admissionFrame) !== undefined
+            ) {
+              return {
+                ok: false,
+                reason: `Existing slot ${existingSlot} failed admitRemoteSlot without genuine ring eviction at frame ${bundle.admissionFrame}`,
+                seed,
+                scenario,
+                finalFrame: tick,
+                rollbacks: 0,
+              };
+            }
+            for (let f = bundle.snapshotFrame; f <= existingCore.getFrame(); f += 1) {
+              const hs = hostSess.getRingSnapshot(f);
+              const es = existing.getRingSnapshot(f);
+              if (hs && es && (hs.rdramHash !== es.rdramHash || hs.cpuHash !== es.cpuHash)) {
+                return {
+                  ok: false,
+                  reason: `Existing slot ${existingSlot} diverged from host at frame ${f} before late-join re-anchor`,
+                  seed,
+                  scenario,
+                  finalFrame: tick,
+                  rollbacks: 0,
+                };
+              }
+            }
             if (!existing.installAdmission(bundle) || !existing.admitRemoteSlot(targetSlot, bundle.admissionFrame)) {
               return {
                 ok: false,

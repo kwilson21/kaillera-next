@@ -164,7 +164,7 @@ jobs:
             echo "::error::detect job result was '$DETECT_RESULT' (required: success)."
             exit 1
           fi
-          if [ "$NETPLAY_TOUCHED" != "true" ] && [ "$RUN_V2_MAC_ROM" != "true" ]; then
+          if [ "$NETPLAY_TOUCHED" = "false" ] && [ "$RUN_V2_MAC_ROM" = "false" ]; then
             echo "Netplay/core/V2 Mac ROM paths untouched; Mac ROM runner not required."
             exit 0
           fi

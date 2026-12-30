@@ -310,32 +310,45 @@ function loadRecentCommits(days = 14, rev = 'HEAD'): RecentCommitRecord[] {
   return records;
 }
 
-function buildStagedImpactGraph(): ImpactGraph {
-  const graph = buildImpactGraph();
-  const stagedTestFiles = execFileSync('git', ['diff', '--cached', '--name-only', '--diff-filter=AM', '--', 'tests/'], {
-    cwd: ROOT,
-    encoding: 'utf8',
-  })
+function gitLines(args: readonly string[]): string[] {
+  return execFileSync('git', [...args], { cwd: ROOT, encoding: 'utf8' })
     .split('\n')
     .map((s) => s.trim())
-    .filter((s) => s.length > 0 && /\.[mc]?[jt]s$/.test(s));
-  // Drop working-tree outgoing edges from modified test files and re-derive strictly from staged blobs.
-  const modifiedSet = new Set(stagedTestFiles);
+    .filter((s) => s.length > 0);
+}
+
+function buildStagedImpactGraph(): ImpactGraph {
+  const graph = buildImpactGraph();
+  const isScanned = (f: string): boolean => /\.[mc]?[jt]s$/.test(f);
+  const untracked = gitLines(['ls-files', '--others', '--exclude-standard']).filter(isScanned);
+  const unstaged = gitLines(['diff', '--name-only']).filter(isScanned);
+  const stagedAll = gitLines(['diff', '--cached', '--name-only']).filter(isScanned);
+  const stagedDeleted = new Set(gitLines(['diff', '--cached', '--name-only', '--diff-filter=D']));
+  const dirtySet = new Set([...untracked, ...unstaged, ...stagedAll]);
   for (const [, deps] of graph.reverseEdges) {
-    for (const f of modifiedSet) deps.delete(f);
+    for (const f of dirtySet) deps.delete(f);
   }
-  for (const rel of stagedTestFiles) {
-    const blob = execFileSync('git', ['show', `:${rel}`], { cwd: ROOT, encoding: 'utf8' });
+  const indexOverlay = new Set([...unstaged, ...stagedAll].filter((f) => !stagedDeleted.has(f)));
+  for (const rel of indexOverlay) {
+    let blob: string;
+    try {
+      blob = execFileSync('git', ['show', `:${rel}`], {
+        cwd: ROOT,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+      });
+    } catch {
+      continue;
+    }
     for (const spec of extractImportSpecifiers(blob)) {
       if (!spec.startsWith('./') && !spec.startsWith('../')) continue;
       const base = toPosix(relative(ROOT, resolve(ROOT, dirname(rel), spec)));
-      const cands = [base, `${base}.ts`, `${base}.mts`, `${base}.js`, `${base}.mjs`, `${base}/index.ts`];
-      const dep = cands.find((c) => existsSync(resolve(ROOT, c))) ?? base;
+      const dep =
+        [base, `${base}.ts`, `${base}.mts`, `${base}.js`, `${base}.mjs`, `${base}/index.ts`].find((c) =>
+          existsSync(resolve(ROOT, c)),
+        ) ?? base;
       let set = graph.reverseEdges.get(dep);
-      if (!set) {
-        set = new Set<string>();
-        graph.reverseEdges.set(dep, set);
-      }
+      if (!set) graph.reverseEdges.set(dep, (set = new Set<string>()));
       set.add(rel);
     }
   }

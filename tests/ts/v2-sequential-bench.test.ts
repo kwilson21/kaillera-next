@@ -233,24 +233,64 @@ test('compareBenchmarkFiles fails closed on empty/missing metrics, duplicate see
   });
   assert.notEqual(compareBenchmarkFiles(base, candClean).status, 'regression');
 
-  // Non-finite alpha/tau/value returns invalid.
-  assert.equal(
-    evaluatePairedMsprt(
-      { metric: 'm', direction: 1, absFloor: 1, relFraction: 0.1 },
-      [
-        {
-          seed: 1,
-          baselineValue: Number.NaN,
-          candidateValue: 1,
-          baselineDelayFrames: 1,
-          candidateDelayFrames: 1,
-          failedRollbacks: 0,
-          resyncs: 0,
-          hashMismatches: 0,
-        },
-      ],
-      { alpha: Number.NaN },
-    ).decision,
-    'invalid',
+  // Non-finite alpha, tau, and sample value each independently return invalid.
+  const validPair = {
+    seed: 1,
+    baselineValue: 1,
+    candidateValue: 1,
+    baselineDelayFrames: 1,
+    candidateDelayFrames: 1,
+    failedRollbacks: 0,
+    resyncs: 0,
+    hashMismatches: 0,
+  };
+  const mSpec = { metric: 'm', direction: 1 as const, absFloor: 1, relFraction: 0.1 };
+  assert.equal(evaluatePairedMsprt(mSpec, [validPair], { alpha: Number.NaN }).decision, 'invalid');
+  assert.equal(evaluatePairedMsprt(mSpec, [validPair], { tau: Number.NaN }).decision, 'invalid');
+  assert.equal(evaluatePairedMsprt(mSpec, [{ ...validPair, baselineValue: Number.NaN }]).decision, 'invalid');
+
+  // Overflow-gap mMax conservative bound: 50% (20,230) + 50% (400,300) must NOT falsely reject-regression.
+  const mixedOverflowPairs = Array.from({ length: 40 }, (_, i) => ({
+    seed: i + 1,
+    baselineValue: i % 2 === 0 ? 20 : 400,
+    candidateValue: i % 2 === 0 ? 230 : 300,
+    baselineDelayFrames: 1,
+    candidateDelayFrames: 1,
+    failedRollbacks: 0,
+    resyncs: 0,
+    hashMismatches: 0,
+  }));
+  const ovRes = evaluatePairedMsprt(
+    { metric: 'forwardGapP95Ms', direction: 1, absFloor: 8.33, relFraction: 0.2 },
+    mixedOverflowPairs,
+    { isOverflowGapMetric: true },
   );
+  assert.notEqual(ovRes.decision, 'reject-regression', `expected conservative bound, got ${ovRes.reason}`);
+
+  // Duplicate metric names return invalid.
+  const dupBase = JSON.stringify({
+    metrics: [
+      { metric: 'm', direction: 1, absFloor: 1, relFraction: 0.1, samples: [{ seed: 1, value: 1, delayFrames: 1 }] },
+      { metric: 'm', direction: 1, absFloor: 1, relFraction: 0.1, samples: [{ seed: 1, value: 1, delayFrames: 1 }] },
+    ],
+  });
+  assert.equal(compareBenchmarkFiles(dupBase, candClean).status, 'invalid');
+
+  // Unpaired candidate hard-gate failure still returns regression.
+  const candUnpairedFail = JSON.stringify({
+    metrics: [
+      {
+        metric: 'applicationRttMs',
+        direction: 1,
+        absFloor: 10,
+        relFraction: 0.1,
+        samples: [
+          { seed: 1, value: 40, delayFrames: 1 },
+          { seed: 2, value: 40, delayFrames: 1 },
+          { seed: 99, value: 40, delayFrames: 1, hashMismatches: 1 },
+        ],
+      },
+    ],
+  });
+  assert.equal(compareBenchmarkFiles(base, candUnpairedFail).status, 'regression');
 });

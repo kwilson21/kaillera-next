@@ -21,7 +21,7 @@ import {
 
 export { buildImpactGraph, type ImpactGraph, type SelectImpactedOptions } from './impact-rules.ts';
 
-const SAFE_ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}(?:[T ][0-9:.+-Z]+)?$/;
+const SAFE_ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}(?:[T ][0-9:.+Z-]+)?$/;
 
 export interface ImpactSelection {
   readonly fullSuite: boolean;

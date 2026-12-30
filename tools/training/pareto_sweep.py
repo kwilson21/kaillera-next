@@ -15,7 +15,14 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-from tools.training.dataset import MIN_REAL_HELDOUT, MAX_SYNTH_MATCHES, JoinedReplayMatch, ProdProfile, RealRecord
+from tools.training.dataset import (
+    MIN_REAL_HELDOUT,
+    MAX_SYNTH_MATCHES,
+    REAL_RECORD_STRUCT,
+    JoinedReplayMatch,
+    ProdProfile,
+    RealRecord,
+)
 from tools.training.train_qualification import qualify_for_publication, verify_smoke_replay
 
 
@@ -122,12 +129,18 @@ class EpsilonParetoArchive:
         bucket = self._feasible if candidate.feasible else self._infeasible
         cand_box = self._eps_box(obj)
         cand_hv = compute_dominated_hypervolume(candidate)
+        cand_rank = (cand_hv, -candidate.adv_step_delta, sum(obj))
         for existing in bucket:
             ex_obj = existing.objectives()
             if _weak_dominates(ex_obj, obj):
                 return False
-            if cand_box is not None and self._eps_box(ex_obj) == cand_box:
-                if compute_dominated_hypervolume(existing) >= cand_hv:
+            if (
+                not _strict_dominates(obj, ex_obj)
+                and cand_box is not None
+                and self._eps_box(ex_obj) == cand_box
+            ):
+                ex_rank = (compute_dominated_hypervolume(existing), -existing.adv_step_delta, sum(ex_obj))
+                if ex_rank >= cand_rank:
                     return False
         kept = [
             existing
@@ -418,19 +431,23 @@ def sweep_with_compiled_trainer(
     with tempfile.TemporaryDirectory(prefix="kn_v2_pareto_sweep_") as tmp:
         tmp_path = Path(tmp)
         exe = compile_fn(tmp_path)
-        write_flag = True
+        for bin_name, records in (("real_train.bin", real_train), ("real_test.bin", real_test)):
+            bin_path = tmp_path / bin_name
+            if records:
+                with bin_path.open("wb") as fp:
+                    for rec in records:
+                        fp.write(REAL_RECORD_STRUCT.pack(*rec))
+            else:
+                bin_path.unlink(missing_ok=True)
 
         def _eval(cfg: PredictorConfig) -> dict[str, Any]:
-            nonlocal write_flag
-            should_write = write_flag
-            write_flag = False
             return run_compiled_fn(
                 exe,
                 tmp_path,
                 profile,
-                real_train=real_train if should_write else None,
-                real_test=real_test if should_write else None,
-                reuse_existing_bins=not should_write,
+                real_train=None,
+                real_test=None,
+                reuse_existing_bins=True,
                 synth_matches=synth_matches,
                 real_weight=real_weight,
                 epochs=cfg.epochs,

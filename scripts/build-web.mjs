@@ -6,7 +6,7 @@ import { resolve, sep } from 'node:path';
 import { build } from 'esbuild';
 import { fileURLToPath } from 'node:url';
 
-const root = fileURLToPath(new URL('..', import.meta.url));
+const root = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const metafileArgIdx = process.argv.indexOf('--metafile');
 const metafilePath = metafileArgIdx >= 0 ? process.argv[metafileArgIdx + 1] : undefined;
 if (metafileArgIdx >= 0 && (!metafilePath || metafilePath.startsWith('--'))) {
@@ -147,9 +147,22 @@ if (emitV2Metafile && metafilePath) {
     ...allowedReal,
   ];
   const parentDir = resolve(resolvedMeta, '..');
-  const inside = (base, target) => target === base || target.startsWith(`${base}${sep}`);
+  const inside = (base, target) => {
+    const cleanBase = base.length > 1 && base.endsWith(sep) ? base.slice(0, -1) : base;
+    return target === cleanBase || target.startsWith(`${cleanBase}${sep}`);
+  };
   if (!allowedLexical.some((b) => inside(b, resolvedMeta))) {
     throw new Error(`Refusing --metafile write outside workspace or tmpdir: ${resolvedMeta}`);
+  }
+  // Verify the nearest existing ancestor's realpath BEFORE mkdirSync so symlinks cannot create dirs outside allowed roots.
+  let ancestor = parentDir;
+  while (!existsSync(ancestor)) {
+    const next = resolve(ancestor, '..');
+    if (next === ancestor) break;
+    ancestor = next;
+  }
+  if (!existsSync(ancestor) || !allowedReal.some((b) => inside(b, realpathSync(ancestor)))) {
+    throw new Error(`Refusing --metafile write through symlink outside workspace or tmpdir: ${resolvedMeta}`);
   }
   mkdirSync(parentDir, { recursive: true });
   const realParent = realpathSync(parentDir);

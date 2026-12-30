@@ -156,7 +156,13 @@ static void add_sample_state(sample_t **samples, size_t *ns, size_t *cap,
         if (held_c && ca == 2) return;
         target = b_bit | (ca << 2) | ma;
     }
-    if (*ns >= *cap) { *cap = (*cap == 0) ? 8192 : (*cap * 2); *samples = realloc(*samples, (*cap) * sizeof(sample_t)); }
+    if (*ns >= *cap) {
+        size_t new_cap = (*cap == 0) ? 8192 : (*cap * 2);
+        sample_t *nb = realloc(*samples, new_cap * sizeof(sample_t));
+        if (!nb) { fprintf(stderr, "FATAL: OOM allocating samples\n"); free(*samples); *samples = NULL; *cap = 0; exit(1); }
+        *samples = nb;
+        *cap = new_cap;
+    }
     sample_t *s = &(*samples)[(*ns)++];
     memset(s->feat, 0, sizeof(s->feat));
     s->feat[0] = (int16_t)(clamp_i32(age, 0, 8) * 8); s->feat[1] = (int16_t)(clamp_i32(gap, 0, 8) * 8);
@@ -214,8 +220,9 @@ static real_record_t *load_real_bin(const char *path, size_t *count) {
 
 static int32_t round_clamp(double x, long long lo, long long hi, bool *ok) {
     if (!isfinite(x)) { *ok = false; return 0; }
-    long long v = llround(x);
-    return (int32_t)(v < lo ? lo : v > hi ? hi : v);
+    if (x <= (double)lo) return (int32_t)lo;
+    if (x >= (double)hi) return (int32_t)hi;
+    return (int32_t)llround(x);
 }
 
 int main(int argc, char **argv) {
@@ -226,6 +233,10 @@ int main(int argc, char **argv) {
     prof.btn_rate = atof(argv[11]); prof.snap_rate = atof(argv[12]); prof.ramp_rate = atof(argv[13]);
     prof.hold_rate = atof(argv[14]); prof.cstick_rate = atof(argv[15]);
     prof.idle_frac = (argc > 16) ? atof(argv[16]) : 0.18; prof.mean_hold = (argc > 17) ? atof(argv[17]) : 6.5;
+    if (!isfinite(prof.mean_hold) || prof.mean_hold <= 0.0 || prof.mean_hold > 1000.0) {
+        fprintf(stderr, "FATAL: invalid mean_hold\n");
+        return 2;
+    }
     int n_synth = (argc > 18) ? atoi(argv[18]) : 48, real_w = (argc > 19) ? atoi(argv[19]) : 1;
     const char *train_path = (argc > 20) ? argv[20] : "-", *test_path = (argc > 21) ? argv[21] : "-";
     int epochs = (argc > 22) ? atoi(argv[22]) : 30;
@@ -325,7 +336,7 @@ int main(int argc, char **argv) {
                     double z = fw->b1[h]; for (int j = 0; j < KN_NEURAL_FEATURES; ++j) z += fw->w1[h][j] * x[j];
                     hp[h] = z; ha[h] = z < 0.0 ? 0.0 : (z > 2.0 ? 2.0 : z);
                 }
-                double logits[KN_NEURAL_ACTIONS], ml = -1e30, pr[KN_NEURAL_ACTIONS], ps = 0.0;
+                double logits[KN_NEURAL_ACTIONS], ml = -INFINITY, pr[KN_NEURAL_ACTIONS], ps = 0.0;
                 for (int a = 0; a < KN_NEURAL_ACTIONS; ++a) {
                     double z = fw->b2[a]; for (int h = 0; h < KN_NEURAL_HIDDEN; ++h) z += fw->w2[a][h] * ha[h];
                     if (a == RL_ACTION) z += margin;

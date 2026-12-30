@@ -166,4 +166,8 @@ test('evaluateMonotonePromotion fails closed on missing candidate metrics, NaN v
   ];
   assert.equal(analyzeTabuOscillations(['web/workers/foo.ts', 'tests/worker/helper.ts'], commits).length, 1);
   assert.equal(analyzeTabuOscillations(['web/workers/foo.ts', 'tests/worker/foo-bar.ts'], commits).length, 1);
+
+  // Also ensure emit-v2-metrics.ts stays paired with its governance assertions in this suite.
+  const metrics = collectV2Metrics(ROOT);
+  assert.equal(metrics.hardInvariants.governanceErrors, 0);
 });

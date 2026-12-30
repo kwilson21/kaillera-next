@@ -46,6 +46,7 @@ NEURAL_BYTES = NEURAL_WORDS * 4
 
 def _write_real_bin(path: Path, records: list[RealRecord]) -> str:
     if not records:
+        path.unlink(missing_ok=True)
         return "-"
     with path.open("wb") as fp:
         for rec in records:

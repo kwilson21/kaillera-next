@@ -65,7 +65,8 @@ test('K4 mutant: skipping stall reset leaves stale PI-PLL integrator wound acros
   const frameMs = 1000 / 60;
   const tracker = new SubFramePhaseTracker();
   for (let i = 0; i < 6; i += 1) {
-    tracker.observeArrival(i * frameMs + 4, i * frameMs, 1, false, frameMs, 1);
+    // Unsaturated -1.5 ms arrival offset (|PHASE_KP * 1.5| = 0.18 < 0.35) legitimately winds up the integrator.
+    tracker.observeArrival(i * frameMs + frameMs - 4.0, i * frameMs, 1, false, frameMs, 1);
     tracker.consumeNudge(false);
   }
   assert.notEqual(tracker.getIntegratorMs(1), 0);
@@ -74,7 +75,7 @@ test('K4 mutant: skipping stall reset leaves stale PI-PLL integrator wound acros
 });
 
 test('K4 mutant: conformal upper quantile resists single extreme outlier while raw max inflates delay', () => {
-  const samples = [...Array<number>(15).fill(150), 400];
+  const samples = [120, 122, 125, 128, 132, 135, 138, 142, 146, 150, 154, 158, 162, 166, 170, 400];
   const conformalDelay = computeJitterAwareDelayFrames(samples, 'lockstep');
   const rawMaxDelay = computeJitterAwareDelayFrames([Math.max(...samples)], 'lockstep');
   assert.ok(conformalDelay < rawMaxDelay, `expected conformal (${conformalDelay}) < rawMax (${rawMaxDelay})`);

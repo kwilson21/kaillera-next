@@ -219,12 +219,12 @@ jobs:
             echo "::error::detect-v1 result was '$DETECT_RESULT' (required: success)."
             exit 1
           fi
-          if [ "$RUN_V2_BROWSER" = "true" ] && [ "$V2_RESULT" != "success" ]; then
-            echo "::error::V2 browser suite result was '$V2_RESULT' (required: success)."
+          if [ "$RUN_V2_BROWSER" != "false" ] && [ "$V2_RESULT" != "success" ]; then
+            echo "::error::V2 browser suite result was '$V2_RESULT' (required: success; run_v2='$RUN_V2_BROWSER')."
             exit 1
           fi
-          if [ "$RUN_V1_BROWSER" = "true" ] && [ "$V1_RESULT" != "success" ]; then
-            echo "::error::V1 browser matrix result was '$V1_RESULT' (required: success)."
+          if [ "$RUN_V1_BROWSER" != "false" ] && [ "$V1_RESULT" != "success" ]; then
+            echo "::error::V1 browser matrix result was '$V1_RESULT' (required: success; run_v1='$RUN_V1_BROWSER')."
             exit 1
           fi
           echo "Browser gate passed (run_v1=$RUN_V1_BROWSER, run_v2=$RUN_V2_BROWSER)."

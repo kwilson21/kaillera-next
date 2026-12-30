@@ -123,3 +123,12 @@ test('non-tautological historical backtest since 2026-12-01 achieves >=85% recal
     `expected >=70% V1 false-trigger reduction, got ${summary.v1FalseTriggerEliminatedPct.toFixed(1)}%`,
   );
 });
+
+test('V2-staged web/static assets trigger both V1 and V2 browser suites', () => {
+  const graph = buildImpactGraph();
+  const sel = selectImpactedSuites(['web/static/play.css'], graph);
+  assert.equal(sel.runV1Browser, true);
+  assert.equal(sel.runV2Browser, true);
+  const selErr = selectImpactedSuites(['web/static/error-v2.html'], graph);
+  assert.equal(selErr.runV2Browser, true);
+});

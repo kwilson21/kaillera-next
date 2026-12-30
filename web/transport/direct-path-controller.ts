@@ -40,7 +40,6 @@ export class DirectPathController {
   private lastReplayAtMs: number | null = null;
   private remoteAnswerAccepted = false;
   private lastAcceptedOfferSdp: string | null = null;
-  private lastRttPolledAtMs: number | null = null;
   private lastPolledSfuRttMs: number | null = null;
 
   constructor(opts: DirectPathControllerOptions) {
@@ -106,7 +105,14 @@ export class DirectPathController {
   }
 
   startDirectProbe(nowMs: number = this.nowMsFn(), probeGeneration?: number): boolean {
-    if (this.closed || this.machine.phase !== 'sfu-connected') return false;
+    const isResponderUpgrade =
+      this.machine.phase === 'direct-probing' &&
+      !isOfferInitiator(this.machine.localSlot, this.machine.remoteSlot) &&
+      !this.machine.remoteOfferAccepted &&
+      probeGeneration !== undefined &&
+      probeGeneration > this.machine.probeGeneration;
+    if (this.closed || (this.machine.phase !== 'sfu-connected' && !isResponderUpgrade)) return false;
+    if (isResponderUpgrade) this.direct.teardownProbe();
     this.resetSignalCache();
     this.apply({ type: 'START_DIRECT_PROBE', nowMs, probeGeneration });
     if (!isDirectPolicyEligible(this.machine.policy) || this.machine.localSlot === this.machine.remoteSlot) {
@@ -178,7 +184,8 @@ export class DirectPathController {
     if (this.closed) return;
     const wasDirect = isDirect(this.machine.phase);
     this.apply({ type: 'NETWORK_CHANGED', nowMs });
-    this.fallbackIfLeftDirect(wasDirect, nowMs);
+    if (wasDirect) this.fallbackIfLeftDirect(wasDirect, nowMs);
+    else this.dual.markDirectDisconnected(nowMs, 'network-change');
   }
 
   tick(nowMs: number = this.nowMsFn()): void {
@@ -201,16 +208,21 @@ export class DirectPathController {
     this.apply({ type: 'TICK', nowMs });
     this.fallbackIfLeftDirect(wasDirect, nowMs);
     this.syncCheckDeadline(nowMs);
+    const currentSfuRtt = this.sfu.getRttMs(this.machine.remoteSlot);
     if (
       this.dual.getActivePath() === 'direct-1v1' &&
       this.direct.getMeasuredRttMs(this.machine.remoteSlot) !== null &&
-      (this.lastRttPolledAtMs === null ||
-        nowMs - this.lastRttPolledAtMs >= 1_500 ||
-        (nowMs === this.lastRttPolledAtMs && this.sfu.getRttMs(this.machine.remoteSlot) !== this.lastPolledSfuRttMs))
+      this.lastPolledSfuRttMs !== null &&
+      currentSfuRtt !== this.lastPolledSfuRttMs
     ) {
+      this.lastPolledSfuRttMs = currentSfuRtt;
       this.syncEvaluateHealth(nowMs);
     }
-    if (this.machine.phase === 'sfu-connected' && this.dual.canReprobeDirect(nowMs)) {
+    if (
+      isOfferInitiator(this.machine.localSlot, this.machine.remoteSlot) &&
+      this.machine.phase === 'sfu-connected' &&
+      this.dual.canReprobeDirect(nowMs)
+    ) {
       this.startDirectProbe(nowMs);
     }
   }
@@ -219,7 +231,6 @@ export class DirectPathController {
     if (this.closed) return null;
     const rtt = await this.direct.pollStatsRtt();
     if (!this.closed && rtt !== null) {
-      this.lastRttPolledAtMs = nowMs;
       this.lastPolledSfuRttMs = this.sfu.getRttMs(this.machine.remoteSlot);
       this.syncEvaluateHealth(nowMs);
     }
@@ -253,6 +264,7 @@ export class DirectPathController {
     this.lastReplayAtMs = null;
     this.remoteAnswerAccepted = false;
     this.lastAcceptedOfferSdp = null;
+    this.lastPolledSfuRttMs = null;
   }
 
   private pushOutboundSignal(msg: ControlRtcSignal): void {
@@ -368,7 +380,7 @@ export class DirectPathController {
     }
     if (
       msg.signal.kind === 'offer' &&
-      m.phase === 'sfu-connected' &&
+      (m.phase === 'sfu-connected' || (m.phase === 'direct-probing' && !m.remoteOfferAccepted)) &&
       !isOfferInitiator(m.localSlot, m.remoteSlot) &&
       isDirectPolicyEligible(m.policy) &&
       msg.fromSlot === m.remoteSlot &&

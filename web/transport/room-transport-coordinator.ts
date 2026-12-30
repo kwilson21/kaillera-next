@@ -316,6 +316,7 @@ export class RoomTransportCoordinator implements TransportAdapter {
       st &&
       st.phase === 'sfu-connected' &&
       st.lastFallbackTrigger === 'direct-probe-timeout' &&
+      st.probeGeneration === 1 &&
       this.timeoutRetryCount < MAX_DIRECT_PROBE_TIMEOUT_RETRIES
     ) {
       if (this.timeoutRetryAtMs === null) {

@@ -229,8 +229,15 @@ export function transitionPeerConnection(state: PeerConnectionState, event: Peer
       const nextRetryCount = state.retryCount + 1;
       return { ...state, retryCount: nextRetryCount, nextRetryAtMs: event.nowMs + getRetryBackoffMs(nextRetryCount) };
     }
-    case 'START_DIRECT_PROBE':
-      if (state.phase !== 'sfu-connected' || state.localSlot === state.remoteSlot) return state;
+    case 'START_DIRECT_PROBE': {
+      if (state.localSlot === state.remoteSlot) return state;
+      const responderUpgrade =
+        state.phase === 'direct-probing' &&
+        !isOfferInitiator(state.localSlot, state.remoteSlot) &&
+        !state.remoteOfferAccepted &&
+        event.probeGeneration !== undefined &&
+        event.probeGeneration > state.probeGeneration;
+      if (state.phase !== 'sfu-connected' && !responderUpgrade) return state;
       if (!isDirectPolicyEligible(state.policy))
         return { ...state, lastFallbackTrigger: policyFallbackTrigger(state.policy) };
       return enterWait(state, 'direct-probing', event.nowMs + DIRECT_CONNECT_DEADLINE_MS, {
@@ -240,6 +247,7 @@ export function transitionPeerConnection(state: PeerConnectionState, event: Peer
             : state.probeGeneration + 1,
         lastFallbackTrigger: null,
       });
+    }
     case 'DIRECT_RTT_DEGRADED':
       return isDirectPhase(state.phase) ? fallbackToSfu(state, 'direct-rtt-degraded') : state;
     case 'NETWORK_CHANGED':

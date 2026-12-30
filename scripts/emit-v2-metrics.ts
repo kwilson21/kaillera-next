@@ -14,7 +14,7 @@ import { checkImportBoundaries } from './check-import-boundaries.ts';
 import { GatesLedgerSchema } from './governance-schemas.ts';
 import { isMainModule } from './impact-rules.ts';
 
-const ROOT = fileURLToPath(new URL('../', import.meta.url));
+const ROOT = resolve(fileURLToPath(new URL('../', import.meta.url)));
 
 // Golden VGP calibration constants pinned independently of vgp-stick.ts so drift raises vgpCurveError > 0.
 const GOLDEN_DEADZONE = 0.12;
@@ -109,7 +109,9 @@ function measureGovernanceState(rootDir: string): GovernanceState {
     const counterpart = new Map(matrix.requirements.map(({ id, counterpart: dp }) => [id, dp]));
     const offDiagonal = entries.filter((e) => counterpart.get(e.fr) !== e.dp).length;
     const accidental = entries.filter((e) => e.kind === 'accidental').length;
-    if (sccTarget) {
+    if (result.classification === 'no perfect matching' || !sccTarget) {
+      errors += 1;
+    } else {
       if (offDiagonal > sccTarget.activeOffDiagonalMax) errors += 1;
       if (result.largestScc > sccTarget.activeLargestSccMax) errors += 1;
       if (accidental > sccTarget.activeAccidentalMax) errors += 1;
@@ -270,12 +272,26 @@ function parseCli(argv: readonly string[]): void {
       ...(validRunnerTemp ? [resolve(runnerTemp)] : []),
       ...allowedReal,
     ];
-    const inside = (base: string, target: string): boolean => target === base || target.startsWith(`${base}${sep}`);
+    const inside = (base: string, target: string): boolean => {
+      const cleanBase = base.length > 1 && base.endsWith(sep) ? base.slice(0, -1) : base;
+      return target === cleanBase || target.startsWith(`${cleanBase}${sep}`);
+    };
     if (!allowedLexical.some((b) => inside(b, resolved))) {
       throw new Error(`Refusing --write outside workspace or tmpdir: ${resolved}`);
     }
-    mkdirSync(dirname(resolved), { recursive: true });
-    const realParent = realpathSync(dirname(resolved));
+    const parentDir = dirname(resolved);
+    // Verify the nearest existing ancestor's realpath BEFORE mkdirSync so symlinks cannot create dirs outside allowed roots.
+    let ancestor = parentDir;
+    while (!existsSync(ancestor)) {
+      const next = dirname(ancestor);
+      if (next === ancestor) break;
+      ancestor = next;
+    }
+    if (!existsSync(ancestor) || !allowedReal.some((b) => inside(b, realpathSync(ancestor)))) {
+      throw new Error(`Refusing --write through symlink outside workspace or tmpdir: ${resolved}`);
+    }
+    mkdirSync(parentDir, { recursive: true });
+    const realParent = realpathSync(parentDir);
     if (!allowedReal.some((b) => inside(b, realParent))) {
       throw new Error(`Refusing --write through symlink outside workspace or tmpdir: ${resolved}`);
     }

@@ -162,6 +162,7 @@ export function createPeerRttMeter(
   getView: () => RoomView | null,
   getLocalSlot: () => number | null,
   nowMs: () => number = defaultMonotonicNowMs,
+  getPeerNormalStepMs?: (slot: number) => number | null | undefined,
 ): PeerRttMeter {
   const history = new PeerRttHistory();
   const seatIdentities = new Map<number, string>();
@@ -219,6 +220,7 @@ export function createPeerRttMeter(
         (slot) => sampled.get(slot),
         (slot) => history.getSamples(slot),
         modeOverride,
+        getPeerNormalStepMs,
       );
     },
     getMaxConnectedRemoteRttMs: () => {

@@ -184,9 +184,15 @@ export class DualPathTransport implements TransportAdapter {
 
   updatePolicy(next: DualPathPolicy): void {
     this.policy = next;
-    if (!isDirectFastPathAllowed(next) && (this.activePath === 'direct-1v1' || this.activeProbeGeneration !== null)) {
-      const reason: FallbackReason = next.activeSlotCount !== 2 ? 'multi-party-sfu' : 'policy-sfu-only';
-      this.fallbackToSfu(reason);
+    if (!isDirectFastPathAllowed(next)) {
+      if (this.activePath === 'direct-1v1' || this.activeProbeGeneration !== null) {
+        const reason: FallbackReason = next.activeSlotCount !== 2 ? 'multi-party-sfu' : 'policy-sfu-only';
+        this.fallbackToSfu(reason);
+      } else {
+        this.reprobeEligible = false;
+        this.lastFallbackAtMs = null;
+        this.reprobeAttemptsUsed = 0;
+      }
     }
   }
 
@@ -377,6 +383,7 @@ export class DualPathTransport implements TransportAdapter {
     } else {
       this.reprobeEligible = false;
       this.lastFallbackAtMs = null;
+      this.reprobeAttemptsUsed = 0;
     }
     this.onFallback?.(reason);
   }

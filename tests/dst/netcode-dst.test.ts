@@ -9,7 +9,7 @@ import { z } from 'zod';
 import { SeededRng } from '../../web/netcode/local-fake-transport.ts';
 import { runDstMatch, type DstScenario } from './dst-harness.ts';
 import { MapElitesArchive, mutateGenome, seedInitialGenomes, type DstFaultGenome } from './map-elites-archive.ts';
-import { formatCorpusEntry, minimizeFailingTrace } from './trace-minimizer.ts';
+import { formatCorpusEntry } from './trace-minimizer.ts';
 
 const CorpusSchema = z.object({
   seeds: z.array(
@@ -24,6 +24,13 @@ const CorpusSchema = z.object({
         'solo_to_2p',
         'departed_slot_seal',
       ]),
+      frames: z.number().int().positive().optional(),
+      playerCount: z.union([z.literal(2), z.literal(3), z.literal(4)]).optional(),
+      delay: z.number().int().min(0).optional(),
+      lossRate: z.number().min(0).max(1).optional(),
+      jitterFrames: z.number().int().min(0).optional(),
+      baseLatencyFrames: z.number().int().min(0).optional(),
+      directedProfile: z.enum(['uniform', 'micro_nudge', 'burst_jitter']).optional(),
     }),
   ),
 });
@@ -81,18 +88,13 @@ function formatMinimizedFailure(f: WorkerFailure): string {
   if (f.jitterFrames !== undefined) opts.jitterFrames = f.jitterFrames;
   if (f.baseLatencyFrames !== undefined) opts.baseLatencyFrames = f.baseLatencyFrames;
   if (f.directedProfile !== undefined) opts.directedProfile = f.directedProfile;
-  const horizons = [60, 120, 180, 240, 300];
+  const horizons = [30, 60, 120, 180, 240, 300];
   let minimizedFrames = 300;
-  if (!runDstMatch(f.seed, f.scenario, { ...opts, frames: 300 }).ok) {
-    const min = minimizeFailingTrace(
-      horizons,
-      (cand) => {
-        const target = cand.length > 0 ? Math.max(...cand) : 30;
-        return !runDstMatch(f.seed, f.scenario, { ...opts, frames: target }).ok;
-      },
-      (h) => String(h),
-    );
-    minimizedFrames = min.minimized.length > 0 ? Math.max(...min.minimized) : 30;
+  for (const h of horizons) {
+    if (!runDstMatch(f.seed, f.scenario, { ...opts, frames: h }).ok) {
+      minimizedFrames = h;
+      break;
+    }
   }
   const entry = formatCorpusEntry(f.seed, f.scenario, f.reason ?? 'unknown', minimizedFrames, {
     playerCount: f.playerCount,
@@ -108,6 +110,7 @@ function formatMinimizedFailure(f: WorkerFailure): string {
 interface WorkerHandle {
   readonly worker: Worker;
   readonly promise: Promise<WorkerReply>;
+  cancel(): Promise<number>;
 }
 
 function spawnWorker(
@@ -130,9 +133,10 @@ function spawnWorker(
       scenarios: SCENARIOS,
     },
   });
+  let settled = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
   const promise = new Promise<WorkerReply>((resolvePromise, rejectPromise) => {
-    let settled = false;
-    const timer = setTimeout(() => {
+    timer = setTimeout(() => {
       if (settled) return;
       settled = true;
       worker.terminate().catch(() => {});
@@ -158,7 +162,16 @@ function spawnWorker(
       rejectPromise(new Error(`DST worker exited with code ${code} without posting a result`));
     });
   });
-  return { worker, promise };
+  return {
+    worker,
+    promise,
+    cancel: () => {
+      settled = true;
+      if (timer !== undefined) clearTimeout(timer);
+      promise.catch(() => {});
+      return worker.terminate();
+    },
+  };
 }
 
 test('ADR D20 DST contract: >=10,000 deterministic matches (80% uniform + 20% MAP-Elites 2P-4P) in <5s', async () => {
@@ -169,7 +182,14 @@ test('ADR D20 DST contract: >=10,000 deterministic matches (80% uniform + 20% MA
 
   // 1. Always run fixed historical counterexample seed corpus first.
   for (const entry of corpus.seeds) {
-    const res = runDstMatch(entry.seed, entry.scenario, { frames: 300 });
+    const cOpts: MutableDstMatchOptions = { frames: entry.frames ?? 300 };
+    if (entry.playerCount !== undefined) cOpts.playerCount = entry.playerCount;
+    if (entry.delay !== undefined) cOpts.delay = entry.delay;
+    if (entry.lossRate !== undefined) cOpts.lossRate = entry.lossRate;
+    if (entry.jitterFrames !== undefined) cOpts.jitterFrames = entry.jitterFrames;
+    if (entry.baseLatencyFrames !== undefined) cOpts.baseLatencyFrames = entry.baseLatencyFrames;
+    if (entry.directedProfile !== undefined) cOpts.directedProfile = entry.directedProfile;
+    const res = runDstMatch(entry.seed, entry.scenario, cOpts);
     assert.equal(res.ok, true, `Corpus seed ${entry.seed} (${entry.scenario}) failed: ${res.reason}`);
     passed += 1;
   }
@@ -186,14 +206,13 @@ test('ADR D20 DST contract: >=10,000 deterministic matches (80% uniform + 20% MA
   Atomics.store(shared, 2, 0);
 
   const handles: WorkerHandle[] = [];
-  for (let w = 0; w < workers - 1; w += 1) {
-    handles.push(spawnWorker(sab, uniformEndIdx, ISLAND_COUNT, MATCHES_PER_ISLAND, baseSeed, 300));
-  }
-
   const allCellKeys = new Set<string>();
   let mainFailure: WorkerFailure | null = null;
 
   try {
+    for (let w = 0; w < workers - 1; w += 1) {
+      handles.push(spawnWorker(sab, uniformEndIdx, ISLAND_COUNT, MATCHES_PER_ISLAND, baseSeed, 300));
+    }
     // Phase 1 on main thread: uniform sweep batches.
     while (!mainFailure && Atomics.load(shared, 1) === 0) {
       const start = Atomics.add(shared, 0, BATCH_SIZE);
@@ -273,7 +292,7 @@ test('ADR D20 DST contract: >=10,000 deterministic matches (80% uniform + 20% MA
       for (const key of reply.cellKeys) allCellKeys.add(key);
     }
   } finally {
-    await Promise.allSettled(handles.map((h) => h.worker.terminate()));
+    await Promise.allSettled(handles.map((h) => h.cancel()));
   }
 
   const elapsedMs = performance.now() - t0;

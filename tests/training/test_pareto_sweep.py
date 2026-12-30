@@ -83,6 +83,10 @@ class ParetoSweepTests(unittest.TestCase):
                 self.assertNotIn(node.module.split(".")[0], forbidden)
 
     def test_epsilon_pareto_archive_filters_dominated_points_and_duplicates(self) -> None:
+        def _cand(seed: int, rb: float, step: float, ramp: float, adv: float) -> ParetoCandidate:
+            cfg = PredictorConfig(epochs=8, lr=0.03, wrong_alpha=4.0, l2_reg=1e-4, seed=seed)
+            return ParetoCandidate(cfg, 0, rb, step, ramp, adv, True, (), {})
+
         archive = EpsilonParetoArchive(epsilon=0.002)
         base_cfg = PredictorConfig(epochs=8, lr=0.03, wrong_alpha=4.0, l2_reg=1e-4)
         dominant = ParetoCandidate(base_cfg, 0, 0.35, 0.32, 0.50, 0.0, True, (), {})
@@ -179,6 +183,64 @@ class ParetoSweepTests(unittest.TestCase):
         self.assertIsNotNone(mutated_winner)
         assert mutated_winner is not None
         self.assertEqual(mutated_winner.config.seed, 3)
+
+    def test_same_box_strict_dominance_replaces_existing_and_stale_bins_unlinked(self) -> None:
+        from pathlib import Path
+        import tempfile
+        from tools.training.train_predictor import _write_real_bin
+
+        def _cand(seed: int, rb: float, step: float, ramp: float, adv: float) -> ParetoCandidate:
+            cfg = PredictorConfig(epochs=8, lr=0.03, wrong_alpha=4.0, l2_reg=1e-4, seed=seed)
+            return ParetoCandidate(cfg, 0, rb, step, ramp, adv, True, (), {})
+
+        archive = EpsilonParetoArchive(epsilon=0.002)
+        worse = _cand(seed=1, rb=0.3242, step=0.3153, ramp=0.4827, adv=0.0195)
+        better = _cand(seed=2, rb=0.3242, step=0.3153, ramp=0.4827, adv=0.0185)
+        self.assertTrue(archive.add(worse))
+        self.assertTrue(archive.add(better))
+        frontier = archive.feasible_frontier()
+        self.assertEqual(len(frontier), 1)
+        self.assertEqual(frontier[0].config.seed, 2)
+
+        # Negative axis (3D HV == 0.0 for both) still replaces strictly dominated point in same 4D box.
+        neg_archive = EpsilonParetoArchive(epsilon=0.002)
+        neg_worse = _cand(seed=3, rb=0.20, step=0.20, ramp=-0.0500, adv=0.001)
+        neg_better = _cand(seed=4, rb=0.20, step=0.20, ramp=-0.0490, adv=0.001)
+        self.assertTrue(neg_archive.add(neg_worse))
+        self.assertTrue(neg_archive.add(neg_better))
+        self.assertEqual(neg_archive.feasible_frontier()[0].config.seed, 4)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            stale = Path(tmp) / "real_train.bin"
+            stale.write_bytes(b"stale-bytes")
+            self.assertEqual(_write_real_bin(stale, []), "-")
+            self.assertFalse(stale.exists())
+
+    def test_c_trainer_round_clamp_avoids_large_double_sign_flip(self) -> None:
+        import re
+        import subprocess
+        import tempfile
+        from pathlib import Path
+        from tools.training.c_trainer_src import NATIVE_TRAINER_C
+
+        m = re.search(r"static int32_t round_clamp\(.*?^\}", NATIVE_TRAINER_C, re.S | re.M)
+        assert m is not None
+        snippet = (
+            "#include <math.h>\n#include <stdbool.h>\n#include <stdint.h>\n#include <stdio.h>\n"
+            + m.group(0)
+            + "\nint main(void) { bool ok = true;"
+            " int32_t hi = round_clamp(1e20, -30000, 30000, &ok);"
+            " int32_t lo = round_clamp(-1e20, -30000, 30000, &ok);"
+            " int32_t ok1 = (hi == 30000 && lo == -30000 && ok);"
+            " round_clamp(NAN, -30000, 30000, &ok);"
+            " return (ok1 && !ok) ? 0 : 1; }\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            c_path, bin_path = Path(tmp) / "t.c", Path(tmp) / "t"
+            c_path.write_text(snippet, encoding="utf-8")
+            subprocess.run(["cc", "-O2", "-std=c11", "-Wall", "-Wextra", "-Werror", str(c_path), "-lm", "-o", str(bin_path)], check=True)
+            res = subprocess.run([str(bin_path)], check=False)
+            self.assertEqual(res.returncode, 0)
 
 
 if __name__ == "__main__":

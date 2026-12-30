@@ -216,7 +216,7 @@ test('DirectPathController prevents 0ms re-probe storm, avoids double-counting 1
   pcs0[0]!.dc!.open();
   assert.equal(c0.getTransport().getActivePath(), 'direct-1v1');
 
-  // Single +65 ms spike evaluated via 1s pollRtt then tick(t+1000) MUST NOT double-count (score 40 < 75).
+  // Single +65 ms spike evaluated via 1s pollRtt then tick(t+1000) AND tick(t+1500) MUST NOT double-count (score 40 < 75).
   pcs0[0]!.statsRttSec = 0.105; // 105ms vs sfu 40ms -> excess 65, drift 25 -> +40
   await c0.pollRtt(clock.ms);
   assert.equal(c0.getTransport().getActivePath(), 'direct-1v1');
@@ -225,13 +225,31 @@ test('DirectPathController prevents 0ms re-probe storm, avoids double-counting 1
   c0.tick(clock.ms);
   assert.equal(c0.getTransport().getActivePath(), 'direct-1v1');
   assert.equal(c0.getTransport().getCusumScore(), 40);
+  clock.ms += 500;
+  c0.tick(clock.ms);
+  assert.equal(c0.getTransport().getActivePath(), 'direct-1v1');
+  assert.equal(c0.getTransport().getCusumScore(), 40);
+
+  // Null stats poll + repeated tick() MUST NOT re-score stale frozen direct RTT.
+  const origGetStats = pcs0[0]!.getStats.bind(pcs0[0]!);
+  pcs0[0]!.getStats = async () => {
+    throw new Error('stats unavailable');
+  };
+  assert.equal(await c0.pollRtt(clock.ms), null);
+  clock.ms += 2_000;
+  c0.tick(clock.ms);
+  clock.ms += 2_000;
+  c0.tick(clock.ms);
+  assert.equal(c0.getTransport().getCusumScore(), 40);
+  assert.equal(c0.getTransport().getActivePath(), 'direct-1v1');
+  pcs0[0]!.getStats = origGetStats;
 
   // Second fresh +65 ms pollRtt hits 80 >= 75 -> falls back with direct-rtt-degraded trigger (not probe-timeout).
   await c0.pollRtt(clock.ms);
   assert.equal(c0.getTransport().getActivePath(), 'sfu');
   assert.equal(c0.getState().lastFallbackTrigger, 'direct-rtt-degraded');
 
-  // After 30s, tick() auto re-probes once; timing out does NOT spawn another PC on the same tick.
+  // After 30s, initiator tick() auto re-probes once; timing out does NOT spawn another PC on the same tick.
   clock.ms += DIRECT_REPROBE_BASE_COOLDOWN_MS;
   c0.tick(clock.ms);
   assert.equal(pcs0.length, 2);
@@ -239,9 +257,15 @@ test('DirectPathController prevents 0ms re-probe storm, avoids double-counting 1
   c0.tick(clock.ms);
   assert.equal(pcs0.length, 2);
   assert.equal(c0.getState().phase, 'sfu-connected');
+
+  // onNetworkChanged while already on sfu-connected disarms reprobeEligible.
+  c0.onNetworkChanged(clock.ms);
+  clock.ms += DIRECT_REPROBE_BASE_COOLDOWN_MS * 8;
+  c0.tick(clock.ms);
+  assert.equal(pcs0.length, 2);
   c0.close();
 
-  // Responder in sfu-connected accepts higher probeGeneration offer from initiator.
+  // Responder does NOT unilaterally auto-reprobe on tick(), and accepts higher probeGeneration offer even while unaccepted direct-probing.
   const sfu1 = makeFakeSfu(1);
   const pcs1: MockPc[] = [];
   const c1 = new DirectPathController({
@@ -254,6 +278,16 @@ test('DirectPathController prevents 0ms re-probe storm, avoids double-counting 1
     createPeerConnection: () => (pcs1.push(new MockPc()), pcs1.at(-1)!),
   });
   c1.onSfuOpened(clock.ms);
+  c1.getTransport().beginDirectProbe(clock.ms);
+  c1.getTransport().markDirectDisconnected(clock.ms, 'direct-disconnected');
+  clock.ms += DIRECT_REPROBE_BASE_COOLDOWN_MS * 2;
+  c1.tick(clock.ms);
+  assert.equal(pcs1.length, 0, 'responder must not unilaterally auto-reprobe');
+
+  // Enter unaccepted direct-probing at gen 2, then upgrade cleanly on offer gen 3.
+  assert.equal(c1.startDirectProbe(clock.ms, 2), true);
+  assert.equal(c1.getState().probeGeneration, 2);
+  assert.equal(c1.getState().remoteOfferAccepted, false);
   sfu1.deliverControl(0, {
     type: 'rtc-signal',
     attemptId: 7,
@@ -266,7 +300,8 @@ test('DirectPathController prevents 0ms re-probe storm, avoids double-counting 1
   await Promise.resolve();
   assert.equal(c1.getState().phase, 'direct-probing');
   assert.equal(c1.getState().probeGeneration, 3);
-  assert.equal(pcs1.length, 1);
+  assert.equal(c1.getState().remoteOfferAccepted, true);
+  assert.equal(pcs1.length, 2);
   c1.close();
 });
 
@@ -299,20 +334,31 @@ test('SubFramePhaseTracker PI-PLL eliminates drift closed-loop, expires departed
   assert.equal(phase.getIntegratorMs(1), before);
   assert.equal(phase.getIntegratorMs(1.5), 0);
 
-  // Departed peer with large frozen error expires after 8 * frameMs and stops hijacking slot 0.
-  phase.observeArrival(lastStepAtMs + 1, lastStepAtMs, 1, false, frameMs, 2);
-  phase.consumeNudge(false);
-  const laterStep = lastStepAtMs + frameMs * 2;
-  phase.observeArrival(laterStep + frameMs - 2.5, laterStep, 1, false, frameMs, 0);
-  // Silent-stall jump (> 4 * frameMs) resets integrator cleanly.
-  const afterStall = laterStep + frameMs * 10;
+  // Cold-start pre-clamp anti-windup: saturated +8.0 ms error from curInt === 0 MUST NOT integrate.
+  const cold = new SubFramePhaseTracker();
+  cold.observeArrival(frameMs - 2.5 - 8.0, 0, 1, false, frameMs, 0);
+  assert.equal(cold.getIntegratorMs(0), 0, 'pre-clamp saturation from zero must block windup');
+
+  // Departed peer with large unsaturated error expires after 8 * frameMs WITHOUT hitting the 4 * frameMs stall reset.
+  phase.observeArrival(lastStepAtMs + frameMs - 4.0, lastStepAtMs, 1, false, frameMs, 2);
+  assert.notEqual(phase.getIntegratorMs(2), 0);
+  for (let step = 3; step <= 9; step += 3) {
+    const t = lastStepAtMs + frameMs * step;
+    phase.observeArrival(t + frameMs - 2.5, t, 1, false, frameMs, 0);
+    if (step === 6) phase.observeArrival(t + frameMs - 4.0, t, 1, false, frameMs, 1);
+  }
+  assert.equal(phase.getIntegratorMs(2), 0, 'slot 2 must expire after >8 * frameMs');
+  assert.notEqual(phase.getIntegratorMs(1), 0, 'slot 1 must remain until stall jump');
+  // Silent-stall jump (> 4 * frameMs) resets remaining integrator cleanly.
+  const afterStall = lastStepAtMs + frameMs * 16;
   phase.observeArrival(afterStall + frameMs - 2.5, afterStall, 1, false, frameMs, 0);
   assert.equal(phase.getIntegratorMs(1), 0);
   assert.equal(phase.getIntegratorMs(2), 0);
 
   // consumeNudge(true) halves integrator and emits 0.
-  phase.observeArrival(afterStall + 4, afterStall, 1, false, frameMs, 0);
+  phase.observeArrival(afterStall + frameMs - 4.0, afterStall, 1, false, frameMs, 0);
   const preSoft = phase.getIntegratorMs(0);
+  assert.notEqual(preSoft, 0);
   assert.equal(phase.consumeNudge(true), 0);
   assert.equal(phase.getIntegratorMs(0), preSoft * 0.5);
 });
@@ -324,9 +370,10 @@ test('conformal auto-delay is smooth in lockstep, resists single outlier at n=16
   const dHigh = computeJitterAwareDelayFrames(highIqr, 'lockstep');
   assert.ok(dHigh >= dLow && dHigh - dLow <= 1, `expected smooth lockstep transition, got ${dLow} -> ${dHigh}`);
 
-  // Single 400 ms outlier among 15 x 150 ms samples at n=16 must NOT jump rollback delay.
-  const withOutlier = [...Array<number>(15).fill(150), 400];
-  const cleanDelay = computeJitterAwareDelayFrames(Array<number>(16).fill(150), 'rollback');
+  // Single 400 ms outlier among 15 spread inliers (IQR >= 26 ms so blend = 1) at n=16 must NOT jump rollback delay.
+  const inliers = [120, 122, 125, 128, 132, 135, 138, 142, 146, 150, 154, 158, 162, 166, 170];
+  const withOutlier = [...inliers, 400];
+  const cleanDelay = computeJitterAwareDelayFrames([...inliers, 170], 'rollback');
   assert.equal(computeJitterAwareDelayFrames(withOutlier, 'rollback'), cleanDelay);
 
   // PeerRttHistory defaults to >= 20 samples.
