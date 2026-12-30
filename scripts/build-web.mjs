@@ -1,11 +1,18 @@
 // Build the TypeScript bundles into web/static/dist/ (gitignored) and stage Worker assets in web/dist/.
 // Run `npm run build` after fresh checkout or changes to web/src/ or v2 web/ modules.
-import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { cpSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { resolve, sep } from 'node:path';
 import { build } from 'esbuild';
 import { fileURLToPath } from 'node:url';
 
-const root = fileURLToPath(new URL('..', import.meta.url));
+const root = resolve(fileURLToPath(new URL('..', import.meta.url)));
+const metafileArgIdx = process.argv.indexOf('--metafile');
+const metafilePath = metafileArgIdx >= 0 ? process.argv[metafileArgIdx + 1] : undefined;
+if (metafileArgIdx >= 0 && (!metafilePath || metafilePath.startsWith('--'))) {
+  throw new Error('Usage: node scripts/build-web.mjs [--metafile <path>]');
+}
+const emitV2Metafile = Boolean(metafilePath);
 
 const LEGACY_IIFE_BUNDLES = [
   ['web/src/index.ts', 'web/static/dist/kn-core.js'],
@@ -25,7 +32,7 @@ const V2_ESM_ENTRIES = {
   'v2-admin': 'web/admin/index.ts',
 };
 
-await Promise.all([
+const buildResults = await Promise.all([
   ...LEGACY_IIFE_BUNDLES.map(([entry, outfile]) =>
     build({
       absWorkingDir: root,
@@ -54,6 +61,7 @@ await Promise.all([
     minify: true,
     legalComments: 'none',
     logLevel: 'info',
+    metafile: emitV2Metafile,
   }),
   build({
     absWorkingDir: root,
@@ -66,6 +74,7 @@ await Promise.all([
     minify: true,
     legalComments: 'none',
     logLevel: 'info',
+    metafile: emitV2Metafile,
   }),
   build({
     absWorkingDir: root,
@@ -78,6 +87,7 @@ await Promise.all([
     minify: true,
     legalComments: 'none',
     logLevel: 'info',
+    metafile: emitV2Metafile,
   }),
   build({
     absWorkingDir: root,
@@ -90,8 +100,86 @@ await Promise.all([
     minify: true,
     legalComments: 'none',
     logLevel: 'info',
+    metafile: emitV2Metafile,
   }),
 ]);
+
+if (emitV2Metafile && metafilePath) {
+  const merged = { inputs: {}, outputs: {} };
+  for (const res of buildResults.slice(LEGACY_IIFE_BUNDLES.length)) {
+    if (!res.metafile) continue;
+    for (const [key, info] of Object.entries(res.metafile.inputs)) {
+      const existing = merged.inputs[key];
+      if (!existing) {
+        merged.inputs[key] = { ...info, imports: [...(info.imports ?? [])] };
+      } else {
+        const seen = new Set((existing.imports ?? []).map((imp) => `${imp.kind ?? ''}:${imp.path}`));
+        const combined = [...(existing.imports ?? [])];
+        for (const imp of info.imports ?? []) {
+          const k = `${imp.kind ?? ''}:${imp.path}`;
+          if (!seen.has(k)) {
+            seen.add(k);
+            combined.push(imp);
+          }
+        }
+        existing.imports = combined;
+      }
+    }
+    Object.assign(merged.outputs, res.metafile.outputs);
+  }
+  const resolvedMeta = resolve(root, metafilePath);
+  const rootReal = realpathSync(root);
+  const tmpReal = realpathSync(tmpdir());
+  const runnerTemp = process.env.RUNNER_TEMP?.trim();
+  const runnerTempReal = runnerTemp && existsSync(runnerTemp) ? realpathSync(runnerTemp) : null;
+  const validRunnerTemp = runnerTemp && runnerTempReal && resolve(runnerTempReal, '..') !== runnerTempReal;
+  const allowedReal = [
+    rootReal,
+    tmpReal,
+    ...(process.platform !== 'win32' && existsSync('/tmp') ? [realpathSync('/tmp')] : []),
+    ...(validRunnerTemp ? [runnerTempReal] : []),
+  ];
+  const allowedLexical = [
+    root,
+    tmpdir(),
+    ...(process.platform !== 'win32' ? ['/tmp'] : []),
+    ...(validRunnerTemp ? [resolve(runnerTemp)] : []),
+    ...allowedReal,
+  ];
+  const parentDir = resolve(resolvedMeta, '..');
+  const inside = (base, target) => {
+    const cleanBase = base.length > 1 && base.endsWith(sep) ? base.slice(0, -1) : base;
+    return target === cleanBase || target.startsWith(`${cleanBase}${sep}`);
+  };
+  if (!allowedLexical.some((b) => inside(b, resolvedMeta))) {
+    throw new Error(`Refusing --metafile write outside workspace or tmpdir: ${resolvedMeta}`);
+  }
+  // Verify the nearest existing ancestor's realpath BEFORE mkdirSync so symlinks cannot create dirs outside allowed roots.
+  let ancestor = parentDir;
+  while (!existsSync(ancestor)) {
+    const next = resolve(ancestor, '..');
+    if (next === ancestor) break;
+    ancestor = next;
+  }
+  if (!existsSync(ancestor) || !allowedReal.some((b) => inside(b, realpathSync(ancestor)))) {
+    throw new Error(`Refusing --metafile write through symlink outside workspace or tmpdir: ${resolvedMeta}`);
+  }
+  mkdirSync(parentDir, { recursive: true });
+  const realParent = realpathSync(parentDir);
+  if (!allowedReal.some((b) => inside(b, realParent))) {
+    throw new Error(`Refusing --metafile write through symlink outside workspace or tmpdir: ${resolvedMeta}`);
+  }
+  let isTargetLink = false;
+  try {
+    isTargetLink = lstatSync(resolvedMeta).isSymbolicLink();
+  } catch {
+    isTargetLink = false;
+  }
+  if (isTargetLink) {
+    throw new Error(`Refusing --metafile write through symlink target: ${resolvedMeta}`);
+  }
+  writeFileSync(resolvedMeta, `${JSON.stringify(merged, null, 2)}\n`);
+}
 
 // Stage clean Cloudflare Worker static assets into web/dist/ (matching worker/wrangler.jsonc).
 const workerAssetsDir = resolve(root, process.env.KN_WORKER_ASSETS_DIR ?? 'web/dist');

@@ -331,10 +331,14 @@ describe('DirectPathController + DirectPeerAdapter (#5)', () => {
     assert.equal(ctrl.getTransport().getActivePath(), 'direct-1v1');
     pcs[2]!.statsRttSec = 0.06;
     await ctrl.pollRtt(clock.ms);
+    assert.equal(ctrl.getTransport().getActivePath(), 'direct-1v1');
+    await ctrl.pollRtt(clock.ms);
+    assert.equal(ctrl.getTransport().getActivePath(), 'direct-1v1');
+    await ctrl.pollRtt(clock.ms);
     assert.equal(ctrl.getTransport().getActivePath(), 'sfu');
     assert.equal(pcs[2]!.closed, true);
 
-    // tick() RTT fallback when SFU RTT improves below directRtt - 25.
+    // tick() RTT fallback when SFU RTT improves below directRtt - 25 (sustained CUSUM degradation).
     sfu.rttMs = 60;
     ctrl.startDirectProbe(clock.ms);
     await flush();
@@ -342,8 +346,14 @@ describe('DirectPathController + DirectPeerAdapter (#5)', () => {
     pcs[3]!.statsRttSec = 0.05; // 50ms <= 60 + 25
     await ctrl.pollRtt(clock.ms);
     assert.equal(ctrl.getTransport().getActivePath(), 'direct-1v1');
-    sfu.rttMs = 10; // now 50ms > 10 + 25
+    sfu.rttMs = 10; // excess=40, drift=25 -> +15 per fresh poll (5 polls hit CUSUM threshold 75; tick() alone must NOT re-score stale RTT)
+    for (let i = 0; i < 4; i += 1) {
+      await ctrl.pollRtt(clock.ms);
+      assert.equal(ctrl.getTransport().getActivePath(), 'direct-1v1');
+    }
     ctrl.tick(clock.ms);
+    assert.equal(ctrl.getTransport().getActivePath(), 'direct-1v1');
+    await ctrl.pollRtt(clock.ms);
     assert.equal(ctrl.getState().phase, 'sfu-connected');
     assert.equal(ctrl.getTransport().getActivePath(), 'sfu');
     assert.equal(pcs[3]!.closed, true);

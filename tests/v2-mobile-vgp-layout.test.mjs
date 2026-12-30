@@ -551,7 +551,22 @@ test(
             await page.evaluate(measureOpenDialog, 'host-leave-dialog'),
             `${spec.name} #host-leave-dialog`,
           );
+          await page.evaluate(() => {
+            const dlg = document.getElementById('host-leave-dialog');
+            if (!dlg || !dlg.open) return;
+            delete dlg.dataset.leaveClosed;
+            dlg.addEventListener(
+              'close',
+              () => {
+                dlg.dataset.leaveClosed = '1';
+              },
+              { once: true },
+            );
+          });
           await page.locator('#host-leave-dialog button[type="submit"]').click();
+          await page
+            .locator('#host-leave-dialog[data-leave-closed="1"]')
+            .waitFor({ state: 'attached', timeout: 5_000 });
 
           await page.evaluate(() => {
             const dlg = document.getElementById('host-return-dialog');

@@ -257,15 +257,56 @@ export class SymmetricGgpoTracker {
   }
 }
 
+export const PHASE_TARGET_LEAD_MS = 2.5;
+export const PHASE_KP = 0.12;
+export const PHASE_KI = 0.025;
+export const PHASE_INTEGRAL_MAX_MS = 0.2;
+export const PHASE_NUDGE_LIMIT_MS = 0.35;
+
 /**
- * Smoothly aligns guest frame boundary so peer packets land just before tick boundaries (~2.5 ms target lead),
- * eliminating sub-frame phase beat without starving frame cadence.
+ * Discrete-time Type-2 PI phase-locked loop (PI-PLL) with median-of-3 outlier filtering and
+ * multi-peer critical-slot selection so guest frame boundaries align to ~2.5 ms arrival lead
+ * with zero steady-state clock-drift error and anti-windup safety during stalls/throttles.
  */
 export class SubFramePhaseTracker {
   private pendingNudgeMs = 0;
+  private lastStepObservedMs = Number.NEGATIVE_INFINITY;
+  private readonly lastIntegratedStepBySlot = new Float64Array(MAX_PLAYERS).fill(Number.NEGATIVE_INFINITY);
+  private readonly integrator = new Float64Array(MAX_PLAYERS);
+  private readonly errRing = new Float64Array(MAX_PLAYERS * 3);
+  private readonly errCount = new Uint8Array(MAX_PLAYERS);
+  private readonly errHead = new Uint8Array(MAX_PLAYERS);
+  private readonly lastErrAbs = new Float64Array(MAX_PLAYERS);
+  private readonly lastObserved = new Uint8Array(MAX_PLAYERS);
+  private readonly lastObservedAtMs = new Float64Array(MAX_PLAYERS).fill(Number.NEGATIVE_INFINITY);
 
   reset(): void {
     this.pendingNudgeMs = 0;
+    this.lastStepObservedMs = Number.NEGATIVE_INFINITY;
+    this.lastIntegratedStepBySlot.fill(Number.NEGATIVE_INFINITY);
+    this.integrator.fill(0);
+    this.errRing.fill(0);
+    this.errCount.fill(0);
+    this.errHead.fill(0);
+    this.lastErrAbs.fill(0);
+    this.lastObserved.fill(0);
+    this.lastObservedAtMs.fill(Number.NEGATIVE_INFINITY);
+  }
+
+  clearSlot(slot: number): void {
+    if (!Number.isInteger(slot) || slot < 0 || slot >= MAX_PLAYERS) return;
+    this.integrator[slot] = 0;
+    this.lastIntegratedStepBySlot[slot] = Number.NEGATIVE_INFINITY;
+    this.errCount[slot] = 0;
+    this.errHead[slot] = 0;
+    this.lastErrAbs[slot] = 0;
+    this.lastObserved[slot] = 0;
+    this.lastObservedAtMs[slot] = Number.NEGATIVE_INFINITY;
+  }
+
+  getIntegratorMs(slot = 0): number {
+    if (!Number.isInteger(slot) || slot < 0 || slot >= MAX_PLAYERS) return 0;
+    return this.integrator[slot] ?? 0;
   }
 
   observeArrival(
@@ -274,20 +315,104 @@ export class SubFramePhaseTracker {
     frameCount: number,
     stalled: boolean,
     frameMs = 1000 / 60,
+    slot = 0,
   ): void {
-    if (stalled || frameCount > 2 || !Number.isFinite(lastStepAtMs)) return;
+    if (stalled) {
+      this.reset();
+      return;
+    }
+    if (
+      !Number.isInteger(slot) ||
+      slot < 0 ||
+      slot >= MAX_PLAYERS ||
+      frameCount > 2 ||
+      !Number.isFinite(arriveMs) ||
+      !Number.isFinite(lastStepAtMs) ||
+      !Number.isFinite(frameMs) ||
+      frameMs <= 0
+    ) {
+      return;
+    }
     const sinceStep = arriveMs - lastStepAtMs;
-    if (sinceStep < 0 || sinceStep >= frameMs * 2) return;
+    if (!Number.isFinite(sinceStep) || sinceStep < 0 || sinceStep >= frameMs * 2) return;
+    if (Number.isFinite(this.lastStepObservedMs) && lastStepAtMs - this.lastStepObservedMs > frameMs * 4) {
+      this.reset();
+    }
+    this.lastStepObservedMs = lastStepAtMs;
     const leadMs = frameMs - (sinceStep % frameMs);
-    let err = 2.5 - leadMs;
+    let err = PHASE_TARGET_LEAD_MS - leadMs;
     if (err > frameMs / 2) err -= frameMs;
     if (err < -frameMs / 2) err += frameMs;
-    const raw = err * 0.15;
-    this.pendingNudgeMs = Math.max(-0.35, Math.min(0.35, raw));
+    if (!Number.isFinite(err)) return;
+
+    const base = slot * 3;
+    const head = this.errHead[slot] ?? 0;
+    this.errRing[base + head] = err;
+    this.errHead[slot] = (head + 1) % 3;
+    const count = Math.min(3, (this.errCount[slot] ?? 0) + 1);
+    this.errCount[slot] = count;
+
+    const filteredErr = this.medianForSlot(slot);
+    if (!Number.isFinite(filteredErr)) return;
+
+    this.lastErrAbs[slot] = Math.abs(filteredErr);
+    this.lastObserved[slot] = 1;
+    this.lastObservedAtMs[slot] = arriveMs;
+
+    // Critical-peer selection: expire stale/departed peers and follow the largest live phase error.
+    let criticalSlot = slot;
+    let maxErr = this.lastErrAbs[slot] ?? 0;
+    for (let s = 0; s < MAX_PLAYERS; s += 1) {
+      if (this.lastObserved[s] !== 1) continue;
+      if (arriveMs - (this.lastObservedAtMs[s] ?? Number.NEGATIVE_INFINITY) > frameMs * 8) {
+        this.clearSlot(s);
+        continue;
+      }
+      if ((this.lastErrAbs[s] ?? 0) > maxErr) {
+        maxErr = this.lastErrAbs[s] ?? 0;
+        criticalSlot = s;
+      }
+    }
+    const criticalErr = criticalSlot === slot ? filteredErr : this.medianForSlot(criticalSlot);
+    if (!Number.isFinite(criticalErr)) return;
+
+    // Integrate only the arriving slot's own fresh filtered error once per step with pre-clamp anti-windup.
+    let slotInt = this.integrator[slot] ?? 0;
+    if (lastStepAtMs !== this.lastIntegratedStepBySlot[slot]) {
+      const preRaw = PHASE_KP * filteredErr + slotInt;
+      const unsaturated = Math.abs(preRaw) < PHASE_NUDGE_LIMIT_MS || Math.sign(filteredErr) !== Math.sign(preRaw);
+      if (unsaturated) {
+        slotInt = Math.max(-PHASE_INTEGRAL_MAX_MS, Math.min(PHASE_INTEGRAL_MAX_MS, slotInt + PHASE_KI * filteredErr));
+        this.integrator[slot] = slotInt;
+      }
+      this.lastIntegratedStepBySlot[slot] = lastStepAtMs;
+    }
+
+    const critInt = criticalSlot === slot ? slotInt : (this.integrator[criticalSlot] ?? 0);
+    const raw = PHASE_KP * criticalErr + critInt;
+    if (!Number.isFinite(raw)) return;
+    this.pendingNudgeMs = Math.max(-PHASE_NUDGE_LIMIT_MS, Math.min(PHASE_NUDGE_LIMIT_MS, raw));
+  }
+
+  private medianForSlot(slot: number): number {
+    const base = slot * 3;
+    const count = this.errCount[slot] ?? 0;
+    if (count === 0) return 0;
+    if (count === 1) return this.errRing[base] ?? 0;
+    if (count === 2) return 0.5 * ((this.errRing[base] ?? 0) + (this.errRing[base + 1] ?? 0));
+    const a = this.errRing[base] ?? 0;
+    const b = this.errRing[base + 1] ?? 0;
+    const c = this.errRing[base + 2] ?? 0;
+    return Math.max(Math.min(a, b), Math.min(Math.max(a, b), c));
   }
 
   consumeNudge(softThrottled: boolean): number {
-    const nudge = softThrottled ? 0 : this.pendingNudgeMs;
+    if (softThrottled) {
+      for (let s = 0; s < MAX_PLAYERS; s += 1) this.integrator[s] = (this.integrator[s] ?? 0) * 0.5;
+      this.pendingNudgeMs = 0;
+      return 0;
+    }
+    const nudge = this.pendingNudgeMs;
     this.pendingNudgeMs = 0;
     return nudge;
   }

@@ -376,6 +376,10 @@ describe('RoomTransportCoordinator (Stage 2 S7)', () => {
     a.sfu.rttMs = 10;
     a.pcs[0]!.statsRttSec = 0.06;
     assert.equal(await a.coord.pollRtt(clock.ms), 60);
+    assert.equal(a.coord.getActivePath(), 'direct-1v1');
+    assert.equal(await a.coord.pollRtt(clock.ms), 60);
+    assert.equal(a.coord.getActivePath(), 'direct-1v1');
+    assert.equal(await a.coord.pollRtt(clock.ms), 60);
     assert.deepEqual(
       [a.coord.getActivePath(), a.pcs[0]!.closed, a.coord.getDirectState()?.phase],
       ['sfu', true, 'sfu-connected'],

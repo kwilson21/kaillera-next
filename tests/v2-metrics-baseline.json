@@ -1,0 +1,16 @@
+{
+  "hardInvariants": {
+    "mismatches": 0,
+    "mutantsGreen": 0,
+    "governanceErrors": 0,
+    "boundaryViolations": 0,
+    "locViolations": 0
+  },
+  "metrics": {
+    "maxRollbackDepth": 6,
+    "bandwidthSavingsPct": 85.15,
+    "vgpCurveError": 0,
+    "neuralRollbackReduction": 0.3242,
+    "neuralAdversarialDelta": 0
+  }
+}

@@ -22,6 +22,7 @@ export type DirectFallbackTrigger =
   | 'sfu-only-preferred'
   | 'policy-not-2p'
   | 'direct-probe-timeout'
+  | 'direct-rtt-degraded'
   | 'sfu-lost';
 export type PeerTerminalReason = 'sfu-attach-timeout' | 'retry-exhausted' | 'reconnect-deadline';
 export type SignalRejectionReason =
@@ -80,11 +81,12 @@ export type PeerConnectionEvent =
         | 'SFU_OPENED'
         | 'SFU_LOST'
         | 'RETRY_ATTEMPT'
-        | 'START_DIRECT_PROBE'
         | 'NETWORK_CHANGED'
+        | 'DIRECT_RTT_DEGRADED'
         | 'TICK';
       readonly nowMs: number;
     }
+  | { readonly type: 'START_DIRECT_PROBE'; readonly nowMs: number; readonly probeGeneration?: number | undefined }
   | { readonly type: 'POLICY_UPDATED'; readonly policy: PeerPolicy }
   | {
       readonly type: 'SESSION_RESET';
@@ -227,13 +229,27 @@ export function transitionPeerConnection(state: PeerConnectionState, event: Peer
       const nextRetryCount = state.retryCount + 1;
       return { ...state, retryCount: nextRetryCount, nextRetryAtMs: event.nowMs + getRetryBackoffMs(nextRetryCount) };
     }
-    case 'START_DIRECT_PROBE':
-      if (state.phase !== 'sfu-connected' || state.localSlot === state.remoteSlot) return state;
+    case 'START_DIRECT_PROBE': {
+      if (state.localSlot === state.remoteSlot) return state;
+      const responderUpgrade =
+        state.phase === 'direct-probing' &&
+        !isOfferInitiator(state.localSlot, state.remoteSlot) &&
+        !state.remoteOfferAccepted &&
+        event.probeGeneration !== undefined &&
+        event.probeGeneration > state.probeGeneration;
+      if (state.phase !== 'sfu-connected' && !responderUpgrade) return state;
       if (!isDirectPolicyEligible(state.policy))
         return { ...state, lastFallbackTrigger: policyFallbackTrigger(state.policy) };
       return enterWait(state, 'direct-probing', event.nowMs + DIRECT_CONNECT_DEADLINE_MS, {
-        probeGeneration: state.probeGeneration + 1,
+        probeGeneration:
+          event.probeGeneration !== undefined && event.probeGeneration > state.probeGeneration
+            ? event.probeGeneration
+            : state.probeGeneration + 1,
+        lastFallbackTrigger: null,
       });
+    }
+    case 'DIRECT_RTT_DEGRADED':
+      return isDirectPhase(state.phase) ? fallbackToSfu(state, 'direct-rtt-degraded') : state;
     case 'NETWORK_CHANGED':
       return isDirectPhase(state.phase) ? fallbackToSfu(state, 'network-change') : state;
     case 'POLICY_UPDATED':

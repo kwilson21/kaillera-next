@@ -23,8 +23,14 @@ repos:
         name: oxlint
         entry: npx oxlint
         language: system
-        files: ^(web/static|web/src|deploy/static|tests)/.*\.(m?[jt]s)$
+        files: ^(web/static|web/src|web/(netcode|transport|workers|audio|input|demo|play|lobby|join|landing|site|admin|streaming|ui)|shared|worker|scripts|deploy/static|tests)/.*\.(m?[jt]s)$
         exclude: ^web/static/ejs/
+      - id: v2-agentic-promotion
+        name: V2 Agentic Tabu & Zero-Orphan Gate
+        entry: node scripts/check-agentic-promotion.ts --staged
+        language: system
+        files: ^(core|tools/training|shared|worker)/|^(web/(netcode|transport|workers|audio|input|demo|play|lobby|join|landing|site|admin|streaming|ui)|scripts)/.*\.(ts|mjs|mts)$
+        pass_filenames: false
       - id: check-hash-citations
         name: Hash registry citation check
         entry: bash scripts/check-hash-citations.sh

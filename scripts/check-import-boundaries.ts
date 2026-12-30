@@ -48,13 +48,13 @@ const IMPORT_RE = /(?:import|export)\s+(?:[^'"]*?\s+from\s+)?['"]([^'"]+)['"]|im
 const WINDOW_GLOBAL_RE = /\bwindow\.[A-Za-z_$][\w$]*/g;
 const EXPLICIT_ANY_RE = /(?::\s*any\b|\bas\s+any\b|<any>)/g;
 
-function walk(dir: string): string[] {
+export function walkSourceFiles(dir: string): string[] {
   if (!existsSync(dir)) return [];
   const results: string[] = [];
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
     const full = join(dir, entry.name);
     if (entry.isDirectory()) {
-      results.push(...walk(full));
+      results.push(...walkSourceFiles(full));
     } else if (CODE_EXTS.has(extname(entry.name))) {
       results.push(full);
     }
@@ -62,7 +62,7 @@ function walk(dir: string): string[] {
   return results;
 }
 
-function extractSpecifiers(source: string): string[] {
+export function extractImportSpecifiers(source: string): string[] {
   const out: string[] = [];
   for (const match of source.matchAll(IMPORT_RE)) {
     const spec = match[1] ?? match[2];
@@ -81,11 +81,11 @@ export function checkImportBoundaries(rootDir: string = ROOT): Violation[] {
   const violations: Violation[] = [];
 
   for (const relDir of V2_DIRS) {
-    const files = walk(resolve(rootDir, relDir));
+    const files = walkSourceFiles(resolve(rootDir, relDir));
     for (const file of files) {
       const relPath = relative(rootDir, file).replaceAll('\\', '/');
       const content = readFileSync(file, 'utf8');
-      const specifiers = extractSpecifiers(content);
+      const specifiers = extractImportSpecifiers(content);
 
       // Zero window.* globals in v2 code
       if (WINDOW_GLOBAL_RE.test(content)) {

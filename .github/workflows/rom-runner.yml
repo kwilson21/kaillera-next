@@ -21,6 +21,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       netplay_touched: ${{ steps.guard.outputs.netplay_touched }}
+      run_v2_mac_rom: ${{ steps.impact.outputs.run_v2_mac_rom }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -33,12 +34,25 @@ jobs:
       - name: Check whether netplay or core paths changed
         id: guard
         env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
           PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
         run: |
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            node scripts/check-path-guards.ts --base origin/main --github-output "$GITHUB_OUTPUT"
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            node scripts/check-path-guards.ts --base "origin/${BASE_REF:-main}" --github-output "$GITHUB_OUTPUT"
           else
             echo "netplay_touched=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Compute V2 impact-graph Mac ROM requirement (fail-closed)
+        id: impact
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            node scripts/select-impacted-suites.ts --base "origin/${BASE_REF:-main}" --github-output "$GITHUB_OUTPUT"
+          else
+            echo "run_v2_mac_rom=true" >> "$GITHUB_OUTPUT"
           fi
 
   # K4 security rule: self-hosted Mac runner runs STRICTLY on branches of this
@@ -48,7 +62,7 @@ jobs:
     name: mac-rom-runner
     needs: detect
     if: >-
-      needs.detect.outputs.netplay_touched == 'true' &&
+      (needs.detect.outputs.netplay_touched == 'true' || needs.detect.outputs.run_v2_mac_rom == 'true') &&
       (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: [self-hosted, macOS, ARM64, rom-runner]
     timeout-minutes: 25
@@ -137,17 +151,29 @@ jobs:
     timeout-minutes: 5
     steps:
       - name: Evaluate Mac ROM runner requirement
+        env:
+          DETECT_RESULT: ${{ needs.detect.result }}
+          NETPLAY_TOUCHED: ${{ needs.detect.outputs.netplay_touched }}
+          RUN_V2_MAC_ROM: ${{ needs.detect.outputs.run_v2_mac_rom }}
+          ROM_RESULT: ${{ needs.rom-two-player.result }}
+          EVENT_NAME: ${{ github.event_name }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          BASE_REPO: ${{ github.repository }}
         run: |
-          if [ "${{ needs.detect.outputs.netplay_touched }}" != "true" ]; then
-            echo "Netplay/core paths untouched; Mac ROM runner not required."
-            exit 0
-          fi
-          if [ "${{ github.event_name }}" = "pull_request" ] && [ "${{ github.event.pull_request.head.repo.full_name }}" != "${{ github.repository }}" ]; then
-            echo "::error::Fork PR touched netplay/core paths; self-hosted Mac ROM runner is forbidden on fork PRs (K4)."
+          if [ "$DETECT_RESULT" != "success" ]; then
+            echo "::error::detect job result was '$DETECT_RESULT' (required: success)."
             exit 1
           fi
-          if [ "${{ needs.rom-two-player.result }}" != "success" ]; then
-            echo "::error::Mac ROM runner result was '${{ needs.rom-two-player.result }}' (required: success)."
+          if [ "$NETPLAY_TOUCHED" = "false" ] && [ "$RUN_V2_MAC_ROM" = "false" ]; then
+            echo "Netplay/core/V2 Mac ROM paths untouched; Mac ROM runner not required."
+            exit 0
+          fi
+          if [ "$EVENT_NAME" = "pull_request" ] && [ "$HEAD_REPO" != "$BASE_REPO" ]; then
+            echo "::error::Fork PR touched netplay/core/V2 Mac ROM paths; self-hosted Mac ROM runner is forbidden on fork PRs (K4)."
+            exit 1
+          fi
+          if [ "$ROM_RESULT" != "success" ]; then
+            echo "::error::Mac ROM runner result was '$ROM_RESULT' (required: success)."
             exit 1
           fi
           echo "Mac ROM runner passed."

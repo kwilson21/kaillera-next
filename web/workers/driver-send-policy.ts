@@ -292,8 +292,12 @@ export function processDriverRemoteBatchMeta(p: {
   if (p.ackFrame !== undefined) p.tracker.recordPeerAck(p.slot, p.ackFrame);
   const boundedStart = Math.min(p.startFrame, p.tracker.getHighestContiguous(p.slot) + MAX_FUTURE_REMOTE_WINDOW);
   p.ggpo.noteRemotePacket(p.slot, boundedStart, p.ackFrame);
-  if (p.mode === 'rollback' && p.localSlot > 0 && !p.streamingHost && p.slot === p.remoteSlots[0]) {
-    p.phaseSync.observeArrival(p.nowMs, p.lastStepAtMs, p.frameCount, p.stalled);
+  if (p.mode === 'rollback' && p.localSlot > 0 && !p.streamingHost && p.remoteSlots.includes(p.slot)) {
+    if (p.tracker.getSealFrame(p.slot) >= 0) {
+      p.phaseSync.clearSlot(p.slot);
+    } else if (!p.paused) {
+      p.phaseSync.observeArrival(p.nowMs, p.lastStepAtMs, p.frameCount, p.stalled, 1000 / 60, p.slot);
+    }
   }
   if (p.paused || p.streamingHost) return;
   if (
