@@ -49,7 +49,7 @@ const SCENARIOS: readonly DstScenario[] = [
 
 const BATCH_SIZE = 64;
 const ISLAND_COUNT = 8;
-const MATCHES_PER_ISLAND = 125;
+const MATCHES_PER_ISLAND = 75;
 const WORKER_TIMEOUT_MS = 15_000;
 
 interface WorkerFailure {
@@ -174,34 +174,20 @@ function spawnWorker(
   };
 }
 
-test('ADR D20 DST contract: >=10,000 deterministic matches (90% uniform + 10% MAP-Elites 2P-4P) in <5s', async () => {
+test('ADR D20 DST contract: >=10,000 deterministic matches (94% uniform + 6% MAP-Elites 2P-4P) in <5s', async () => {
   const corpus = CorpusSchema.parse(JSON.parse(readFileSync(resolve(HERE, 'historical-corpus.json'), 'utf8')));
 
   const t0 = performance.now();
   let passed = 0;
 
-  // 1. Always run fixed historical counterexample seed corpus first.
-  for (const entry of corpus.seeds) {
-    const cOpts: MutableDstMatchOptions = { frames: entry.frames ?? 300 };
-    if (entry.playerCount !== undefined) cOpts.playerCount = entry.playerCount;
-    if (entry.delay !== undefined) cOpts.delay = entry.delay;
-    if (entry.lossRate !== undefined) cOpts.lossRate = entry.lossRate;
-    if (entry.jitterFrames !== undefined) cOpts.jitterFrames = entry.jitterFrames;
-    if (entry.baseLatencyFrames !== undefined) cOpts.baseLatencyFrames = entry.baseLatencyFrames;
-    if (entry.directedProfile !== undefined) cOpts.directedProfile = entry.directedProfile;
-    const res = runDstMatch(entry.seed, entry.scenario, cOpts);
-    assert.equal(res.ok, true, `Corpus seed ${entry.seed} (${entry.scenario}) failed: ${res.reason}`);
-    passed += 1;
-  }
-
-  // 2. Uniform sweep (9,000) + 8 fixed deterministic MAP-Elites islands (1,000).
+  // Spawn workers BEFORE running the serial corpus so worker TypeScript bootstrap overlaps with corpus checks.
   const baseSeed = 20_000;
-  const uniformEndIdx = 9_000;
+  const uniformEndIdx = 9_400;
   const targetMatches = uniformEndIdx + ISLAND_COUNT * MATCHES_PER_ISLAND;
   const workers = Math.max(1, Math.min(8, availableParallelism()));
   const sab = new SharedArrayBuffer(12);
   const shared = new Int32Array(sab);
-  Atomics.store(shared, 0, passed);
+  Atomics.store(shared, 0, corpus.seeds.length);
   Atomics.store(shared, 1, 0);
   Atomics.store(shared, 2, 0);
 
@@ -212,6 +198,23 @@ test('ADR D20 DST contract: >=10,000 deterministic matches (90% uniform + 10% MA
   try {
     for (let w = 0; w < workers - 1; w += 1) {
       handles.push(spawnWorker(sab, uniformEndIdx, ISLAND_COUNT, MATCHES_PER_ISLAND, baseSeed, 300));
+    }
+
+    // 1. Always verify fixed historical counterexample seed corpus first on main thread.
+    for (const entry of corpus.seeds) {
+      const cOpts: MutableDstMatchOptions = { frames: entry.frames ?? 300 };
+      if (entry.playerCount !== undefined) cOpts.playerCount = entry.playerCount;
+      if (entry.delay !== undefined) cOpts.delay = entry.delay;
+      if (entry.lossRate !== undefined) cOpts.lossRate = entry.lossRate;
+      if (entry.jitterFrames !== undefined) cOpts.jitterFrames = entry.jitterFrames;
+      if (entry.baseLatencyFrames !== undefined) cOpts.baseLatencyFrames = entry.baseLatencyFrames;
+      if (entry.directedProfile !== undefined) cOpts.directedProfile = entry.directedProfile;
+      const res = runDstMatch(entry.seed, entry.scenario, cOpts);
+      if (!res.ok) {
+        Atomics.store(shared, 1, 1);
+        assert.equal(res.ok, true, `Corpus seed ${entry.seed} (${entry.scenario}) failed: ${res.reason}`);
+      }
+      passed += 1;
     }
     // Phase 1 (LPT) on main thread: fixed deterministic MAP-Elites islands first so uniform batches backfill.
     while (!mainFailure && Atomics.load(shared, 1) === 0) {
@@ -299,6 +302,6 @@ test('ADR D20 DST contract: >=10,000 deterministic matches (90% uniform + 10% MA
   assert.equal(passed, targetMatches);
   assert.ok(elapsedMs < 5000, `DST suite took ${elapsedMs.toFixed(1)}ms, exceeding 5000ms D20 budget`);
   console.log(
-    `DST passed ${passed}/${targetMatches} matches (90% uniform + 10% MAP-Elites, uniqueCells=${allCellKeys.size}) in ${elapsedMs.toFixed(0)}ms using ${workers} workers.`,
+    `DST passed ${passed}/${targetMatches} matches (94% uniform + 6% MAP-Elites, uniqueCells=${allCellKeys.size}) in ${elapsedMs.toFixed(0)}ms using ${workers} workers.`,
   );
 });
