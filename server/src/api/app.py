@@ -2329,6 +2329,10 @@ def create_app(lifespan=None) -> FastAPI:
     def privacy_page() -> Response:
         return Response(content=(_web_dir / "privacy.html").read_text(), media_type="text/html")
 
+    def _is_public_og_room(room) -> bool:  # noqa: ANN001
+        """Only listed, unpassworded, non-expired rooms may enrich OG previews."""
+        return bool(room and room.listed and not room.password and not host_return_expired(room))
+
     @app.get("/play.html")
     def play_page(request: Request) -> Response:
         room_id = request.query_params.get("room")
@@ -2337,20 +2341,20 @@ def create_app(lifespan=None) -> FastAPI:
         game_hint = request.query_params.get("game")
         # Treat query params as untrusted: only feed room_id/game_id into OG
         # tag builders if they pass the same alnum format the signaling layer
-        # enforces. Otherwise drop to the generic homepage tags so user-supplied
-        # query text never reaches meta-tag interpolation, even with escaping.
+        # enforces. Private, passworded, expired, and missing rooms all share
+        # the miss budget and generic tags so OG cannot leak or enumerate them.
         valid_room = bool(room_id and _PUBLIC_ROOM_ID_RE.match(room_id))
         valid_game = bool(game_hint and _PUBLIC_GAME_ID_RE.match(game_hint))
         safe_game = game_hint if valid_game else None
         room = rooms.get(room_id) if valid_room else None
-        if room:
+        if room and _is_public_og_room(room):
             game_id = room.game_id or safe_game
             tags = build_og_tags(
                 host, room_id, _owner_name(room), game_id, spectate, image_url=_live_card_url(host, room_id, room)
             )
-        elif valid_room:
-            tags = build_og_tags(host, room_id, room_id, safe_game, spectate)
         else:
+            if valid_room and not check_ip(_client_ip(request), "room-lookup-miss"):
+                return Response(content="Rate limited", status_code=429, media_type="text/plain")
             tags = build_og_tags(host)
         html = inject_og_tags(_get_play_html(), tags)
         html = _inject_kn_config(
@@ -2364,13 +2368,13 @@ def create_app(lifespan=None) -> FastAPI:
     @app.get("/join")
     def join_page(request: Request) -> Response:
         """Invite page (landing-design §7.2 M2). Static HTML; the room's link
-        preview tags are filled in here so chat apps show who is inviting."""
+        preview tags are filled in here only for listed, unpassworded rooms."""
         room_id = request.query_params.get("room")
         spectate = request.query_params.get("spectate") == "1"
         host = _validated_host(request)
         valid_room = bool(room_id and _PUBLIC_ROOM_ID_RE.match(room_id))
         room = rooms.get(room_id) if valid_room else None
-        if room:
+        if room and _is_public_og_room(room):
             tags = build_og_tags(
                 host,
                 room_id,
@@ -2381,6 +2385,8 @@ def create_app(lifespan=None) -> FastAPI:
                 join_page=True,
             )
         else:
+            if valid_room and not check_ip(_client_ip(request), "room-lookup-miss"):
+                return Response(content="Rate limited", status_code=429, media_type="text/plain")
             tags = build_og_tags(host)
         html = inject_og_tags(_get_join_html(), tags)
         return Response(content=html, media_type="text/html")

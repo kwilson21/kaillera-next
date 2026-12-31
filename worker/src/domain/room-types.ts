@@ -122,3 +122,36 @@ export interface RoomDomainOptions {
   /** Test-only K4 mutant hook: disables stale connectionId guard when true. */
   readonly mutantIgnoreConnectionId?: boolean;
 }
+
+/** Structural contract used by pure lobby helpers without importing `RoomDomain`. */
+export interface RoomLobbyState {
+  readonly roomId: string;
+  roomVersion: number;
+  mode: GameMode;
+  listed: boolean;
+  hasPassword: boolean;
+  captureAllowed: boolean;
+  roomOwnerId: string | null;
+  matchHostSlot: number | null;
+  readonly attemptId: number;
+  readonly delay: number;
+  gameId: string | null;
+  romSha256: string | null;
+  romName: string | null;
+  romSize: number | null;
+  romSharing: boolean;
+  readonly sessionSaveHash: string | null;
+  readonly state: 'lobby' | 'playing' | 'closed';
+  readonly sfuProvider: SfuProvider | null;
+  readonly attemptSlots: number[] | null;
+  attemptContributorWithdrawn: boolean;
+  readonly attemptContributors: Map<string, TrainingConsentStatus>;
+  readonly romSharingAllowed: boolean;
+  lastActivityMs: number;
+  ownerDisconnectedAtMs: number | null;
+  readonly seats: SeatRecord[];
+  readonly spectators: Map<string, SpectatorRecord>;
+  readonly bannedPids: ReadonlySet<string>;
+  readonly moderatedInPlayPids: Set<string>;
+  readonly activeSeals: ReadonlyMap<number, unknown>;
+}

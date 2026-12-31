@@ -1,7 +1,9 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { z } from '../shared/zod-jitless.ts';
-import type { FailoverTarget } from './failover.ts';
+
+export const FailoverTargetSchema = z.enum(['cloudflare', 'home-box']);
+export type FailoverTarget = z.infer<typeof FailoverTargetSchema>;
 
 export const DEFAULT_TIMEOUT_MS = 10_000;
 export const DEFAULT_MAX_BACKUP_AGE_HOURS = 48;

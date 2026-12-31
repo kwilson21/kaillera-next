@@ -430,6 +430,19 @@ mupen64plus-core/src/main/%.o ./mupen64plus-core/src/main/%.o: CFLAGS := $(filte
         echo "    Applied mupen64plus cheat set overflow patch" || \
         { echo "FATAL: cheat set overflow patch failed"; exit 1; }
 
+    # CVE-2025-9688: validate IS Viewer buffer_pos and copy length before adding
+    # (backport of mupen64plus-core 3984137fc0c44110f1ef876adb008885b05a6e18).
+    # Fail closed on missing/empty patch or failed apply check/apply.
+    IS_VIEWER_PATCH="${PATCHES_DIR}/mupen64plus-is-viewer-bounds.patch"
+    if [ ! -s "${IS_VIEWER_PATCH}" ]; then
+        echo "FATAL: mupen64plus-is-viewer-bounds.patch missing or empty"
+        exit 1
+    fi
+    git apply --check "${IS_VIEWER_PATCH}" && \
+        git apply "${IS_VIEWER_PATCH}" && \
+        echo "    Applied mupen64plus IS Viewer bounds patch (CVE-2025-9688)" || \
+        { echo "FATAL: IS Viewer bounds patch failed"; exit 1; }
+
     # RSP HLE audio determinism: mode 1=silent skip, mode 2=process+restore DRAM.
     if ! grep -q "kn_skip_rsp_audio" mupen64plus-rsp-hle/src/hle.c; then
         python3 -c "
