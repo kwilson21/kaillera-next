@@ -144,15 +144,19 @@ async function verifyJoinPassword(ctx: LobbyWsContext, key: string, pw?: string)
   const cur = map?.get(key);
   const inWin = cur !== undefined && nowMs - cur.winMs < PW_WIN_MS;
   const fails = cur && inWin ? cur.fails : 0;
-  if ((cur && nowMs < cur.lockMs) || fails + (cur?.inflight ?? 0) >= 5)
+  const put = (m: Map<string, PwAttempt>, v: PwAttempt) => (m.delete(key), m.set(key, v));
+  if ((cur && nowMs < cur.lockMs) || fails + (cur?.inflight ?? 0) >= 5) {
+    if (map && cur) put(map, cur);
     return wsErr('RATE_LIMITED', 'Too many failed password attempts; try again later', ctx.wakeBroadcasts);
+  }
   if (!map) PW_FAILS.set(room, (map = new Map()));
   if (!cur && map.size >= 256) {
     for (const [k, v] of map) if (!v.inflight && nowMs >= v.lockMs && nowMs - v.winMs >= PW_WIN_MS) map.delete(k);
+    if (map.size >= 256) for (const [k, v] of map) if (!v.inflight && nowMs >= v.lockMs && map.delete(k)) break;
     if (map.size >= 256) for (const [k, v] of map) if (!v.inflight && map.delete(k)) break;
   }
   const rec = { fails, inflight: (cur?.inflight ?? 0) + 1, winMs: cur && inWin ? cur.winMs : nowMs, lockMs: 0 };
-  map.set(key, rec);
+  put(map, rec);
   let ok = false;
   try {
     if (h && s && pw) ok = await verifyRoomPassword(pw, h, s);
@@ -162,7 +166,7 @@ async function verifyJoinPassword(ctx: LobbyWsContext, key: string, pw?: string)
     const w = ok || nowMs - c.winMs < PW_WIN_MS;
     const f = ok ? 0 : (w ? c.fails : 0) + 1;
     if (ok && !inflight) map.delete(key);
-    else map.set(key, { fails: f, inflight, winMs: w ? c.winMs : nowMs, lockMs: f >= 5 ? nowMs + PW_WIN_MS : 0 });
+    else put(map, { fails: f, inflight, winMs: w ? c.winMs : nowMs, lockMs: f >= 5 ? nowMs + PW_WIN_MS : 0 });
   }
   return ok ? null : wsErr('INVALID_PASSWORD', 'Room password required or incorrect', ctx.wakeBroadcasts);
 }
