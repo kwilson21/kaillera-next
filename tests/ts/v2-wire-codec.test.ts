@@ -607,3 +607,106 @@ test('wire-codec bounded decode failures, resyncGen 0..3, and peekInputSlot guar
     assert.equal(dForm2.ok ? dForm2.packet.resyncGen : -1, resyncGen || undefined);
   }
 });
+
+test('wire-codec Form 2 rejects delta tag bit-6 (0x40..0x7f) and length mismatches without mutating context', () => {
+  const ctx = createInputDecodeContext();
+  const attemptId = 0x12345675;
+  const slot = 0;
+  const snapshotAnchors = () => ctx.anchors.map((m) => [...m.entries()].map(([tag, a]) => [tag, { ...a }]));
+
+  const anchor = encodeInputPacket(
+    {
+      version: INPUT_WIRE_VERSION,
+      attemptId,
+      slot,
+      startFrame: 500,
+      ackFrame: 495,
+      frames: [NEUTRAL_INPUT],
+    },
+    { ext: true },
+  );
+  assert.equal(decodeInputPacket(anchor, ctx).ok, true);
+  const before = snapshotAnchors();
+
+  const f0: N64Input = { buttons: 1, lx: 0, ly: 0, cx: 0, cy: 0 };
+  const f1: N64Input = { buttons: 2, lx: 10, ly: -10, cx: 0, cy: 0 };
+  const validForm2 = encodeInputPacket({
+    version: INPUT_WIRE_VERSION,
+    attemptId,
+    slot,
+    startFrame: 520,
+    ackFrame: -1,
+    frames: [f0, f1],
+  });
+  // Layout: 5B hdr + 1B f0Mask (0x01) + 1B f0.buttonsLo + 1B tag (0x0d) + 3B delta payload
+  const tagIdx = 7;
+
+  // Every delta tag in 0x40..0x7f must fail with bad_magic without over-reading or mutating ctx.
+  for (let tag = 0x40; tag <= 0x7f; tag += 1) {
+    const noPayload = validForm2.slice(0, tagIdx + 1);
+    noPayload[tagIdx] = tag;
+    assert.deepEqual(decodeInputPacket(noPayload, ctx), { ok: false, code: 'bad_magic' }, `tag=0x${tag.toString(16)}`);
+    assert.deepEqual(snapshotAnchors(), before);
+
+    const withPayload = new Uint8Array(tagIdx + 1 + 6);
+    withPayload.set(validForm2.subarray(0, tagIdx));
+    withPayload[tagIdx] = tag;
+    assert.deepEqual(
+      decodeInputPacket(withPayload, ctx),
+      { ok: false, code: 'bad_magic' },
+      `tag=0x${tag.toString(16)}`,
+    );
+    assert.deepEqual(snapshotAnchors(), before);
+  }
+
+  // hasExt=1 packet carrying higher startFrame & different attemptId with invalid tag bit-6 must not poison ctx.
+  const extForm2 = encodeInputPacket(
+    {
+      version: INPUT_WIRE_VERSION,
+      attemptId: 0x0badc0d5,
+      slot,
+      startFrame: 900,
+      ackFrame: 890,
+      frames: [f0, f1],
+    },
+    { ext: true },
+  );
+  const extTagIdx = 19;
+  for (const tag of [0x40, 0x55, 0x7f]) {
+    const mutated = extForm2.slice(0, extTagIdx + 1);
+    mutated[extTagIdx] = tag;
+    assert.deepEqual(decodeInputPacket(mutated, ctx), { ok: false, code: 'bad_magic' });
+    assert.deepEqual(snapshotAnchors(), before);
+  }
+
+  // Trailing bytes and truncated body cases must reject cleanly without mutating ctx.
+  for (const extra of [1, 4]) {
+    const trailing = new Uint8Array(validForm2.byteLength + extra);
+    trailing.set(validForm2);
+    assert.deepEqual(decodeInputPacket(trailing, ctx), { ok: false, code: 'trailing_bytes' });
+    assert.deepEqual(snapshotAnchors(), before);
+  }
+  const extTrailing = new Uint8Array(extForm2.byteLength + 1);
+  extTrailing.set(extForm2);
+  assert.deepEqual(decodeInputPacket(extTrailing, ctx), { ok: false, code: 'trailing_bytes' });
+  assert.deepEqual(snapshotAnchors(), before);
+
+  for (const truncLen of [5, 6, 7, 8, 9, 10]) {
+    assert.deepEqual(decodeInputPacket(validForm2.slice(0, truncLen), ctx), { ok: false, code: 'truncated_body' });
+    assert.deepEqual(snapshotAnchors(), before);
+  }
+  // F_HAS_NACK set with missing nackMask byte.
+  const missingNack = validForm2.slice(0, 6);
+  missingNack[5] = 0x40;
+  assert.deepEqual(decodeInputPacket(missingNack, ctx), { ok: false, code: 'truncated_body' });
+  assert.deepEqual(snapshotAnchors(), before);
+
+  // Subsequent valid Form 2 packet still decodes against the unpoisoned anchor and advances it.
+  const ok = decodeInputPacket(validForm2, ctx);
+  assert.equal(ok.ok, true);
+  if (ok.ok) {
+    assert.equal(ok.packet.attemptId, attemptId);
+    assert.equal(ok.packet.startFrame, 520);
+    assert.deepEqual(ok.packet.frames, [f0, f1]);
+  }
+});
