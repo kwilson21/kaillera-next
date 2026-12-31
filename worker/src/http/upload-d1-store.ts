@@ -1,7 +1,6 @@
 import type { UploadClaims } from '../auth/tokens.ts';
 import type { D1DatabaseLike, R2BucketLike } from '../cron/cf-adapters.ts';
-import { isMissingTableMessage } from './observability-schemas.ts';
-import { hashTrainingReceipt } from './training-routes.ts';
+import { hashTrainingReceipt, isMissingTableMessage } from './http-primitives.ts';
 
 const ZERO_SHA = '0'.repeat(64);
 const FLAGGED_DIAGNOSTICS_RETENTION_MS = 180 * 86_400_000;

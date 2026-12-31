@@ -2,11 +2,12 @@ import type { Context, Hono } from 'hono';
 import { RoomIdSchema } from '../../../shared/protocol/room-schemas.ts';
 import { extractClientIp } from '../auth/client-ip.ts';
 import { verifyReconnectToken } from '../auth/tokens.ts';
-import type { D1DatabaseLike, R2BucketLike } from '../cron/cf-adapters.ts';
+import type { D1DatabaseLike } from '../cron/cf-adapters.ts';
 import type { SqlValue } from '../do/do-schema.ts';
-import type { LobbyDirectoryAdapter, RoomDirectoryAdapter } from './api-schemas.ts';
-import { SlidingWindowLimiter, getIsolateRoomLookupLimiter } from './rate-limit.ts';
-import { extractBearerToken } from './upload-routes.ts';
+import { extractBearerToken, type OgPreviewRouteDeps } from './http-primitives.ts';
+import { getIsolateRoomLookupLimiter } from './rate-limit.ts';
+
+export type { OgPreviewRouteDeps };
 
 export const OG_FRAME_MAX_BYTES = 50 * 1024;
 export const OG_FRAME_MAX_W = 640;
@@ -20,22 +21,6 @@ const QUOTA_WINDOW_MS = 60_000;
 export interface JpegDimensions {
   readonly width: number;
   readonly height: number;
-}
-
-export interface OgPreviewRouteDeps {
-  readonly tokenSigningSecret: string;
-  readonly isProd?: boolean;
-  readonly trustedClientIpHeader?: string | undefined;
-  readonly rooms: Pick<RoomDirectoryAdapter, 'validateUploadScope' | 'getRoomView'>;
-  readonly lobby?: Pick<LobbyDirectoryAdapter, 'noteRoomFrame'> | undefined;
-  readonly ipHashSalt?: string;
-  readonly db?: D1DatabaseLike;
-  readonly ogPreviewsBucket?: R2BucketLike;
-  readonly roomLookupLimiter?: SlidingWindowLimiter;
-  readonly frameReadDeadlineMs?: number;
-  readonly ogUploadIpMaxPerMin?: number;
-  readonly ogUploadRoomMaxPerMin?: number;
-  readonly ogUploadGlobalMaxPerMin?: number;
 }
 
 type BytesRead =

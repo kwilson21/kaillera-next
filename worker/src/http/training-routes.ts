@@ -3,15 +3,21 @@ import { z } from '../../../shared/zod-jitless.ts';
 import { extractClientIp } from '../auth/client-ip.ts';
 import type { D1DatabaseLike, R2BucketLike } from '../cron/cf-adapters.ts';
 import type { SqlValue } from '../do/do-schema.ts';
-import { isMissingTableMessage } from './observability-schemas.ts';
+import {
+  RECEIPT_RE,
+  bytesFromHex,
+  hashTrainingReceipt,
+  isMissingTableMessage,
+  type TrainingRouteDeps,
+} from './http-primitives.ts';
 import { SlidingWindowLimiter, TRAINING_CONSENT_MAX_PER_MINUTE } from './rate-limit.ts';
+
+export { RECEIPT_RE, bytesFromHex, hashTrainingReceipt, type TrainingRouteDeps };
 
 export const TRAINING_NOTICE_VERSION = 1;
 export const TRAINING_CONSENT_MAX_BODY_BYTES = 512;
 export const TRAINING_CONSENT_READ_DEADLINE_MS = 5_000;
 export const TRAINING_TOMBSTONE_MAX_PER_MINUTE = 10;
-
-export const RECEIPT_RE = /^[a-f0-9]{64}$/;
 
 const TrainingConsentChoiceSchema = z
   .object({
@@ -19,17 +25,6 @@ const TrainingConsentChoiceSchema = z
     expectedRevision: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER),
   })
   .strict();
-
-export interface TrainingRouteDeps {
-  readonly db?: D1DatabaseLike;
-  readonly krecBucket?: R2BucketLike;
-  readonly ipHashSalt?: string;
-  readonly isProd?: boolean;
-  readonly trustedClientIpHeader?: string | undefined;
-  readonly inputTrainingEnabled?: boolean;
-  readonly trainingConsentLimiter?: SlidingWindowLimiter;
-  readonly trainingConsentReadDeadlineMs?: number;
-}
 
 type JsonValue = string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue };
 
@@ -110,21 +105,6 @@ type ReceiptResult =
   | { readonly ok: false; readonly message: string };
 
 type RateLimitVerdict = { readonly allowed: true; readonly ipHash: string } | { readonly allowed: false };
-
-/** Converts a validated 64-character lowercase hex string into 32 raw bytes. */
-export function bytesFromHex(hex: string): Uint8Array<ArrayBuffer> {
-  const bytes = new Uint8Array(new ArrayBuffer(hex.length / 2));
-  for (let i = 0; i < bytes.byteLength; i += 1) {
-    bytes[i] = Number.parseInt(hex.slice(i * 2, i * 2 + 2), 16);
-  }
-  return bytes;
-}
-
-/** Computes lowercase SHA-256 hex digest of the raw 32-byte receipt (matching Python `bytes.fromhex`). */
-export async function hashTrainingReceipt(receipt: string): Promise<string> {
-  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytesFromHex(receipt)));
-  return Array.from(digest, (b) => b.toString(16).padStart(2, '0')).join('');
-}
 
 async function sha256Hex(text: string): Promise<string> {
   const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text)));
