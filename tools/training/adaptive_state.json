@@ -1,15 +1,15 @@
 {
   "version": 1,
-  "last_decision": "INIT",
-  "consecutive_rejections": 0,
+  "last_decision": "KEEP_CHAMPION",
+  "consecutive_rejections": 1,
   "last_dataset_matches": 0,
   "min_wrong_alpha": 3.0,
   "max_rl_bias_shift": 64,
   "min_l2_reg": 0.0001,
-  "seed_offset": 0,
+  "seed_offset": 17,
   "game_weights": {
-    "ssb64": 1.0,
-    "smash-remix": 1.0
+    "smash-remix": 0.9941,
+    "ssb64": 1.0059
   },
-  "last_failure_modes": []
+  "last_failure_modes": ["NO_IMPROVEMENT", "PER_GAME_REGRESSION"]
 }
