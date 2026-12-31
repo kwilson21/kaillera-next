@@ -136,25 +136,35 @@ export function restoreLobbySocketAttachment(
 }
 
 const PW_WIN_MS = 300_000;
-const PW_FAILS = new WeakMap<RoomDomain, Map<string, { fails: number; winMs: number; lockMs: number }>>();
-function checkPwThrottle(room: RoomDomain, key: string, nowMs: number): boolean {
-  const cur = PW_FAILS.get(room)?.get(key);
-  if (cur && nowMs < cur.lockMs) return true;
-  if (cur && nowMs - cur.winMs >= PW_WIN_MS) PW_FAILS.get(room)?.delete(key);
-  return false;
-}
-function recordPwAttempt(room: RoomDomain, key: string, nowMs: number, ok: boolean): void {
+type PwAttempt = { fails: number; inflight: number; winMs: number; lockMs: number };
+const PW_FAILS = new WeakMap<RoomDomain, Map<string, PwAttempt>>();
+async function verifyJoinPassword(ctx: LobbyWsContext, key: string, pw?: string): Promise<RoomWsOutcome | null> {
+  const { room, nowMs, passwordHash: h, passwordSalt: s } = ctx;
   let map = PW_FAILS.get(room);
-  if (ok) return void map?.delete(key);
-  if (!map) PW_FAILS.set(room, (map = new Map()));
-  const cur = map.get(key);
-  if (!cur && map.size >= 256) {
-    for (const [k, v] of map) if (nowMs >= v.lockMs && nowMs - v.winMs >= PW_WIN_MS) map.delete(k);
-    if (map.size >= 256) map.delete(map.keys().next().value ?? '');
-  }
+  const cur = map?.get(key);
   const inWin = cur !== undefined && nowMs - cur.winMs < PW_WIN_MS;
-  const fails = inWin ? cur.fails + 1 : 1;
-  map.set(key, { fails, winMs: inWin ? cur.winMs : nowMs, lockMs: fails >= 5 ? nowMs + PW_WIN_MS : 0 });
+  const fails = cur && inWin ? cur.fails : 0;
+  if ((cur && nowMs < cur.lockMs) || fails + (cur?.inflight ?? 0) >= 5)
+    return wsErr('RATE_LIMITED', 'Too many failed password attempts; try again later', ctx.wakeBroadcasts);
+  if (!map) PW_FAILS.set(room, (map = new Map()));
+  if (!cur && map.size >= 256) {
+    for (const [k, v] of map) if (!v.inflight && nowMs >= v.lockMs && nowMs - v.winMs >= PW_WIN_MS) map.delete(k);
+    if (map.size >= 256) for (const [k, v] of map) if (!v.inflight && map.delete(k)) break;
+  }
+  const rec = { fails, inflight: (cur?.inflight ?? 0) + 1, winMs: cur && inWin ? cur.winMs : nowMs, lockMs: 0 };
+  map.set(key, rec);
+  let ok = false;
+  try {
+    if (h && s && pw) ok = await verifyRoomPassword(pw, h, s);
+  } finally {
+    const c = map.get(key) ?? rec;
+    const inflight = Math.max(0, c.inflight - 1);
+    const w = ok || nowMs - c.winMs < PW_WIN_MS;
+    const f = ok ? 0 : (w ? c.fails : 0) + 1;
+    if (ok && !inflight) map.delete(key);
+    else map.set(key, { fails: f, inflight, winMs: w ? c.winMs : nowMs, lockMs: f >= 5 ? nowMs + PW_WIN_MS : 0 });
+  }
+  return ok ? null : wsErr('INVALID_PASSWORD', 'Room password required or incorrect', ctx.wakeBroadcasts);
 }
 
 const mintSpecToken = (ctx: LobbyWsContext, pid: string) =>
@@ -235,19 +245,9 @@ export async function handleJoinWsMessage(
       msg.role === 'player' && msg.reconnectToken !== undefined
         ? (await validateJoinReconnectToken(room, msg.pid, msg.reconnectToken, ctx.tokenSigningSecret, nowMs)).ok
         : false;
-    if (!validReconnect) {
-      const ipKey = attachment?.clientIp || connectionId;
-      if (checkPwThrottle(room, ipKey, nowMs))
-        return wsErr('RATE_LIMITED', 'Too many failed password attempts; try again later', wakeBroadcasts);
-      const pwOk =
-        ctx.passwordHash !== null &&
-        ctx.passwordSalt !== null &&
-        typeof msg.password === 'string' &&
-        msg.password.length > 0 &&
-        (await verifyRoomPassword(msg.password, ctx.passwordHash, ctx.passwordSalt));
-      recordPwAttempt(room, ipKey, nowMs, pwOk);
-      if (!pwOk) return wsErr('INVALID_PASSWORD', 'Room password required or incorrect', wakeBroadcasts);
-    }
+    const pwErr =
+      !validReconnect && (await verifyJoinPassword(ctx, attachment?.clientIp || connectionId, msg.password));
+    if (pwErr) return pwErr;
   }
   const cleanName = sanitizeUserText(msg.name, 24) || 'Player';
   const prev = ctx.getPlayerProfile(msg.pid);

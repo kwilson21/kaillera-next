@@ -1452,4 +1452,55 @@ describe('PR #544 Codex Review Fixes (All 19 Findings)', () => {
       crypto.subtle.deriveBits = origDerive;
     }
   });
+
+  it('SEC-003b: prevents concurrent join burst TOCTOU from bypassing the 5-attempt per-IP password throttle', async () => {
+    const digest = await hashRoomPassword('correct-horse');
+    const ctrl = new RoomDOController({ tokenSigningSecret: SIGN_SECRET });
+    const clockMs = 10_000;
+    await ctrl.allocateRoom({
+      roomId: 'THROT2',
+      roomName: 'Throttle Burst',
+      mode: 'rollback',
+      listed: false,
+      hasPassword: true,
+      captureAllowed: false,
+      passwordHash: digest.hashHex,
+      passwordSalt: digest.saltHex,
+      nowMs: clockMs,
+    });
+    const join = (pid: string, password: string) => ({
+      type: 'join' as const,
+      wireVersion: 2 as const,
+      pid,
+      name: pid,
+      role: 'player' as const,
+      sfuOnlyPreferred: false,
+      capabilities: [],
+      password,
+    });
+    const origDerive = crypto.subtle.deriveBits.bind(crypto.subtle);
+    let deriveCalls = 0;
+    crypto.subtle.deriveBits = (...args: Parameters<typeof crypto.subtle.deriveBits>) => {
+      deriveCalls += 1;
+      return origDerive(...args);
+    };
+    try {
+      const results = await Promise.all([
+        ...Array.from({ length: 5 }, (_, i) =>
+          ctrl.handleWsMessage(`c-${i}`, join(`p${i}`, 'wrong'), clockMs, '203.0.113.10'),
+        ),
+        ctrl.handleWsMessage('c-5', join('p5', 'correct-horse'), clockMs, '203.0.113.10'),
+      ]);
+      const invalid = results.filter((r) => !r.ok && r.reply.code === 'INVALID_PASSWORD');
+      const rateLimited = results.filter((r) => !r.ok && r.reply.code === 'RATE_LIMITED');
+      assert.ok(deriveCalls <= 5, `expected <= 5 PBKDF2 calls, got ${deriveCalls}`);
+      assert.ok(invalid.length <= 5, `expected <= 5 INVALID_PASSWORD replies, got ${invalid.length}`);
+      assert.equal(results[5]!.ok, false);
+      assert.equal(results[5]!.reply.code, 'RATE_LIMITED');
+      assert.ok(rateLimited.length >= 1);
+      assert.equal(ctrl.getDomain()?.seats[0]?.pid, null);
+    } finally {
+      crypto.subtle.deriveBits = origDerive;
+    }
+  });
 });
