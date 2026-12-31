@@ -234,7 +234,7 @@
       "kind": "browser",
       "testFiles": ["tests/browser/v2-resumable-transfer.mjs"],
       "negativeControl": null,
-      "status": "pending"
+      "status": "pass"
     },
     {
       "id": "C-PARITY-VGP-AND-DESIGN",
@@ -254,7 +254,7 @@
       "kind": "browser",
       "testFiles": ["tests/browser/v2-remap-wizard.mjs"],
       "negativeControl": null,
-      "status": "pending"
+      "status": "pass"
     },
     {
       "id": "C-PARITY-SWITCH2-USB",
