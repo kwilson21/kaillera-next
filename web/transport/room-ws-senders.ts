@@ -74,6 +74,7 @@ export interface JoinMsgInput {
   readonly sfuOnlyPreferred: boolean;
   readonly capabilities: readonly string[];
   readonly reconnectToken: string | null;
+  readonly spectatorToken?: string | null | undefined;
   readonly password?: string | undefined;
   readonly deviceType?: DeviceType | undefined;
   readonly inputType?: InputType | undefined;
@@ -89,6 +90,7 @@ export function buildJoinMsg(i: JoinMsgInput): ClientWsMessage {
     capabilities: [...i.capabilities],
   };
   if (i.role === 'player' && i.reconnectToken) m.reconnectToken = i.reconnectToken;
+  if (i.role === 'spectator' && i.spectatorToken) m.spectatorToken = i.spectatorToken;
   if (i.password) m.password = i.password;
   if (i.deviceType !== undefined) m.deviceType = i.deviceType;
   if (i.inputType !== undefined) m.inputType = i.inputType;

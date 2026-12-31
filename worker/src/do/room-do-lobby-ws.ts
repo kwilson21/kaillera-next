@@ -8,7 +8,7 @@ import type {
 import { findKnownRom } from '../../../shared/roms/known-roms.ts';
 import { sanitizeUserText } from '../auth/admin.ts';
 import { hashRoomPassword, verifyRoomPassword } from '../auth/password.ts';
-import { issueReconnectToken, issueSpectatorSfuToken } from '../auth/tokens.ts';
+import { issueReconnectToken, issueSpectatorSfuToken, verifySpectatorSfuToken } from '../auth/tokens.ts';
 import { moderateRoomMember } from '../domain/room-moderation.ts';
 import type { RoomDomain, SeatRecord } from '../domain/room-state.ts';
 import {
@@ -271,6 +271,15 @@ export async function handleJoinWsMessage(
     const pwErr =
       !validReconnect && (await verifyJoinPassword(ctx, attachment?.clientIp || connectionId, msg.password));
     if (pwErr) return pwErr;
+  }
+  if (msg.role === 'spectator' && room.spectators.has(msg.pid)) {
+    const claims = msg.spectatorToken
+      ? await verifySpectatorSfuToken(msg.spectatorToken, ctx.tokenSigningSecret, Math.floor(nowMs / 1000))
+      : null;
+    if (!claims || claims.roomId !== room.roomId || claims.pid !== msg.pid) {
+      const code = msg.spectatorToken ? 'INVALID_SPECTATOR_TOKEN' : 'spectator_token_required';
+      return wsErr(code, 'Valid spectator token required to rejoin an active spectator PID', wakeBroadcasts);
+    }
   }
   const cleanName = sanitizeUserText(msg.name, 24) || 'Player';
   const prev = ctx.getPlayerProfile(msg.pid);
