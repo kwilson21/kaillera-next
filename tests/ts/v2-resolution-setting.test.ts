@@ -266,6 +266,7 @@ int main(void) {
   /* Netplay must keep RDRAM color/depth copy Off regardless of render scale. */
   assert(strcmp(kn_host_env_lookup_var("mupen64plus-EnableCopyColorToRDRAM", false, false, 4), "Off") == 0);
   assert(strcmp(kn_host_env_lookup_var("mupen64plus-EnableCopyDepthToRDRAM", false, false, 4), "Off") == 0);
+  assert(strcmp(kn_host_env_lookup_var("mupen64plus-EnableCopyAuxToRDRAM", false, false, 4), "False") == 0);
 
   kn_host_set_res_factor(4);
   kn_host_set_res_factor(1);

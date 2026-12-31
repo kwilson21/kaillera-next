@@ -284,6 +284,7 @@ if [[ "${MODE}" == "--webgl2" ]]; then
       "audio-backend-skip-output.patch"
       "mupen64plus-ai-determinism.patch"
       "mupen64plus-cheat-set-overflow.patch"
+      "mupen64plus-is-viewer-bounds.patch"
       "mupen64plus-headless-tick.patch"
       "mupen64plus-glsm-uniform-bounds.patch"
       "mupen64plus-rdp-replay-skip.patch"
@@ -296,6 +297,7 @@ if [[ "${MODE}" == "--webgl2" ]]; then
     for patch_name in "${CORE_PATCHES[@]}"; do
       patch_file="${PATCHES_DIR}/${patch_name}"
       require_nonempty_file "${patch_file}"
+      git -C "${MUPEN_DIR}" apply --check "${patch_file}"
       git -C "${MUPEN_DIR}" apply "${patch_file}"
     done
     for extra_patch in "mupen64plus-deterministic-timing.patch" "mupen64plus-wasm-determinism.patch"; do
