@@ -5,23 +5,25 @@ import { GatesLedgerSchema, JobHealthSchema, phaseAtOrBefore } from './governanc
 
 const ROOT = fileURLToPath(new URL('../', import.meta.url));
 
-function main() {
-  const gates = GatesLedgerSchema.parse(JSON.parse(readFileSync(resolve(ROOT, 'governance/gates.json'), 'utf8')));
+export function checkScheduledJobs(rootDir: string = ROOT, nowMs: number = Date.now()) {
+  const gates = GatesLedgerSchema.parse(JSON.parse(readFileSync(resolve(rootDir, 'governance/gates.json'), 'utf8')));
   const errors: string[] = [];
-  const nowMs = Date.now();
   let activeChecked = 0;
 
   for (const [jobName, cfg] of Object.entries(gates.scheduledJobs)) {
     if (!phaseAtOrBefore(cfg.activeFromPhase, gates.activePhase)) continue;
     activeChecked += 1;
 
-    const healthPath = resolve(ROOT, cfg.healthFile);
+    const healthPath = resolve(rootDir, cfg.healthFile);
     if (!existsSync(healthPath)) {
       errors.push(`K6 violation: scheduled job "${jobName}" missing health file ${cfg.healthFile}`);
       continue;
     }
 
     const health = JobHealthSchema.parse(JSON.parse(readFileSync(healthPath, 'utf8')));
+    if (/^bootstrap-initial\b/i.test(health.runId)) {
+      errors.push(`K6 violation: scheduled job "${jobName}" has bootstrap-initial stamp (runId=${health.runId})`);
+    }
     if (health.lastConclusion !== 'success') {
       errors.push(`K6 violation: scheduled job "${jobName}" last run conclusion was "${health.lastConclusion}"`);
     }
@@ -34,6 +36,11 @@ function main() {
     }
   }
 
+  return { errors, activeChecked };
+}
+
+function main() {
+  const { errors, activeChecked } = checkScheduledJobs();
   if (errors.length > 0) {
     for (const err of errors) console.error(err);
     process.exitCode = 1;
@@ -43,4 +50,4 @@ function main() {
   console.log(`Scheduled-job health check passed (${activeChecked} active job(s) healthy).`);
 }
 
-main();
+if (import.meta.main) main();

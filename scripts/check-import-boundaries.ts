@@ -1,5 +1,5 @@
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
-import { extname, join, relative, resolve } from 'node:path';
+import { extname, join, posix, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = fileURLToPath(new URL('../', import.meta.url));
@@ -21,11 +21,14 @@ export const IMPORT_BOUNDARY_RULES = {
     'web/netcode/ and web/transport/ must not mutate authoritative seat/roster ownership (owned exclusively by RoomDO)',
   'boundary:no-window-globals-v2': 'v2 directories must contain zero window.* global accesses or assignments',
   'boundary:no-explicit-any-v2': 'v2 directories must contain zero explicit TypeScript any annotations or assertions',
+  'boundary:ui-no-play': 'web/ui/ must not import web/play/',
+  'boundary:streaming-no-play': 'web/streaming/ must not import web/play/',
+  'boundary:v2-acyclic-scc': 'V2 module import graph must remain acyclic (Tarjan largest SCC <= 1)',
 } as const;
 
 export type ImportBoundaryRuleId = keyof typeof IMPORT_BOUNDARY_RULES;
 
-const V2_DIRS = [
+export const V2_DIRS = [
   'shared',
   'worker/src',
   'web/netcode',
@@ -35,6 +38,7 @@ const V2_DIRS = [
   'web/input',
   'web/demo',
   'web/play',
+  'web/lobby',
   'web/streaming',
   'web/ui',
   'web/admin',
@@ -77,8 +81,41 @@ interface Violation {
   detail: string;
 }
 
+export function findV2ImportCycles(graph: ReadonlyMap<string, readonly string[]>): string[][] {
+  let seq = 0;
+  const idx = new Map<string, number>();
+  const low = new Map<string, number>();
+  const on = new Set<string>();
+  const stack: string[] = [];
+  const cycles: string[][] = [];
+  const dfs = (v: string): void => {
+    idx.set(v, seq);
+    low.set(v, seq++);
+    stack.push(v);
+    on.add(v);
+    for (const w of graph.get(v) ?? []) {
+      const wi = idx.get(w);
+      if (wi === undefined) {
+        dfs(w);
+        low.set(v, Math.min(low.get(v) ?? 0, low.get(w) ?? 0));
+      } else if (on.has(w)) low.set(v, Math.min(low.get(v) ?? 0, wi));
+    }
+    if (low.get(v) !== idx.get(v)) return;
+    const comp: string[] = [];
+    for (let w = stack.pop(); w !== undefined; w = stack.pop()) {
+      on.delete(w);
+      comp.push(w);
+      if (w === v) break;
+    }
+    if (comp.length > 1) cycles.push(comp.sort());
+  };
+  for (const v of [...graph.keys()].sort()) if (!idx.has(v)) dfs(v);
+  return cycles;
+}
+
 export function checkImportBoundaries(rootDir: string = ROOT): Violation[] {
   const violations: Violation[] = [];
+  const moduleSpecs = new Map<string, string[]>();
 
   for (const relDir of V2_DIRS) {
     const files = walkSourceFiles(resolve(rootDir, relDir));
@@ -86,6 +123,7 @@ export function checkImportBoundaries(rootDir: string = ROOT): Violation[] {
       const relPath = relative(rootDir, file).replaceAll('\\', '/');
       const content = readFileSync(file, 'utf8');
       const specifiers = extractImportSpecifiers(content);
+      moduleSpecs.set(relPath, specifiers);
 
       // Zero window.* globals in v2 code
       if (WINDOW_GLOBAL_RE.test(content)) {
@@ -187,9 +225,44 @@ export function checkImportBoundaries(rootDir: string = ROOT): Violation[] {
           }
         }
       }
+
+      const has = (re: RegExp) => specifiers.some((s) => re.test(s));
+      const add = (rule: ImportBoundaryRuleId, detail: string) => violations.push({ rule, file: relPath, detail });
+      const inTick =
+        relPath === 'web/netcode/rollback-session.ts' || (relPath.startsWith('web/netcode/') && /tick/.test(relPath));
+      if (inTick && (has(/(auto[-_]?resync|resync[-_]?clock|recovery[-_]?clock)/i) || /\bautoResync\b/.test(content)))
+        add('boundary:no-resync-in-tick', 'Forbidden auto-resync/recovery in tick loop');
+      const inCli = relPath.startsWith('web/netcode/') || relPath.startsWith('web/transport/');
+      if (
+        inCli &&
+        (has(/(?:^|\/)(room-do|room-state)(?:\.\w+)?$/) ||
+          /\b(assignSeat|evictSeat|claimSeat|grantHost|transferHost|mutateRoster|setSeatOwner)\b/.test(content))
+      )
+        add('boundary:no-client-roster-authority', 'Client must not import/mutate roster');
+      if (relPath.startsWith('web/ui/') && has(/(?:^|\/)play(?:\/|$)/))
+        add('boundary:ui-no-play', 'web/ui/ must not import web/play/');
+      if (relPath.startsWith('web/streaming/') && has(/(?:^|\/)play(?:\/|$)/))
+        add('boundary:streaming-no-play', 'web/streaming/ must not import web/play/');
     }
   }
-
+  const known = new Set(moduleSpecs.keys());
+  const graph = new Map<string, string[]>();
+  for (const [f, specs] of moduleSpecs) {
+    const edges: string[] = [];
+    for (const s of specs) {
+      if (!s.startsWith('.')) continue;
+      const b = posix.normalize(posix.join(posix.dirname(f), s));
+      if (known.has(b)) edges.push(b);
+      else for (const ext of CODE_EXTS) if (known.has(b + ext)) edges.push(b + ext);
+    }
+    graph.set(f, edges);
+  }
+  for (const c of findV2ImportCycles(graph))
+    violations.push({
+      rule: 'boundary:v2-acyclic-scc',
+      file: c[0] ?? 'v2',
+      detail: `SCC(${c.length}): ${c.join('->')}`,
+    });
   return violations;
 }
 

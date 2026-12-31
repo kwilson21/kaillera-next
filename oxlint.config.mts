@@ -51,6 +51,8 @@ export default defineConfig({
         'web/site/**/*.ts',
         'web/streaming/**/*.ts',
         'web/ui/**/*.ts',
+        'web/admin/**/*.ts',
+        'web/lobby/**/*.ts',
       ],
       rules: {
         'no-unused-vars': [

@@ -29,6 +29,8 @@
     "web/site/**/*.ts",
     "web/admin/**/*.ts",
     "web/streaming/**/*.ts",
+    "web/lobby/**/*.ts",
+    "web/ui/**/*.ts",
     "shared/**/*.ts",
     "worker/src/**/*.ts",
     "scripts/**/*.ts",

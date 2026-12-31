@@ -2,6 +2,7 @@ import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { extname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
+import { V2_DIRS } from './check-import-boundaries.ts';
 import {
   ContractsLedgerSchema,
   GatesLedgerSchema,
@@ -14,7 +15,17 @@ import {
 
 const ROOT = fileURLToPath(new URL('../', import.meta.url));
 const SOURCE_EXTS = new Set(['.ts', '.tsx', '.js', '.mjs', '.mts', '.py', '.c', '.h']);
-const LOC_SCAN_DIRS = ['web/src', 'web/static', 'worker', 'shared', 'core', 'server', 'build/kn_rollback', 'scripts'];
+const LOC_SCAN_DIRS = [
+  'web/src',
+  'web/static',
+  ...V2_DIRS.filter((d) => d.startsWith('web/')),
+  'worker',
+  'shared',
+  'core',
+  'server',
+  'build/kn_rollback',
+  'scripts',
+];
 const LOC_IGNORE_PREFIXES = ['web/static/ejs/', 'web/static/vendor/', 'web/static/dist/', 'core/softfloat/'];
 
 const PackageManifestSchema = z.object({
@@ -39,6 +50,23 @@ function walkFiles(dir: string, exts: Set<string>): string[] {
     }
   }
   return out;
+}
+
+export const countLines = (text: string): number => text.split('\n').length - (text.endsWith('\n') ? 1 : 0);
+
+export function checkLocViolations(rootDir: string, allowSet: ReadonlySet<string>): string[] {
+  const errs: string[] = [];
+  for (const relDir of LOC_SCAN_DIRS) {
+    for (const file of walkFiles(resolve(rootDir, relDir), SOURCE_EXTS)) {
+      const rel = relative(rootDir, file).replaceAll('\\', '/');
+      if (LOC_IGNORE_PREFIXES.some((p) => rel.startsWith(p))) continue;
+      const lines = countLines(readFileSync(file, 'utf8'));
+      if (lines > 500 && !allowSet.has(rel)) {
+        errs.push(`File ${rel} has ${lines} LOC (>500) and is not in owner-locked loc500Allowlist`);
+      }
+    }
+  }
+  return errs;
 }
 
 function checkNoNullThresholds(obj: Record<string, ThresholdValue>, gateId: string, errors: string[]): void {
@@ -155,16 +183,7 @@ function main() {
       `loc500Allowlist.entries (${gates.loc500Allowlist.entries.length}) exceeds maxCount (${gates.loc500Allowlist.maxCount})`,
     );
   }
-  for (const relDir of LOC_SCAN_DIRS) {
-    for (const file of walkFiles(resolve(ROOT, relDir), SOURCE_EXTS)) {
-      const rel = relative(ROOT, file).replaceAll('\\', '/');
-      if (LOC_IGNORE_PREFIXES.some((prefix) => rel.startsWith(prefix))) continue;
-      const lineCount = readFileSync(file, 'utf8').split('\n').length;
-      if (lineCount > 500 && !allowSet.has(rel)) {
-        errors.push(`File ${rel} has ${lineCount} LOC (>500) and is not in owner-locked loc500Allowlist`);
-      }
-    }
-  }
+  errors.push(...checkLocViolations(ROOT, allowSet));
 
   // 6. Invariant-retirement-map integrity check (100% coverage of 36681562^ + netplay-invariants.md)
   const quintCount = invMap.entries.filter((e) => e.sourceKind === 'quint').length;
@@ -197,4 +216,4 @@ function main() {
   );
 }
 
-main();
+if (import.meta.main) main();

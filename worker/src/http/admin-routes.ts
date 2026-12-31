@@ -1,7 +1,7 @@
 import type { Context, Hono } from 'hono';
 import { AdminAuthGuard, sanitizeUserText } from '../auth/admin.ts';
 import { extractClientIp } from '../auth/client-ip.ts';
-import type { D1DatabaseLike, R2BucketLike } from '../cron/cf-adapters.ts';
+import { createCloudflareCronDeps, type D1DatabaseLike, type R2BucketLike } from '../cron/cf-adapters.ts';
 import type { LobbyDirectoryAdapter } from './api-schemas.ts';
 import { queryInputAudit, queryMatchDetail, queryMatchesList, queryScreenshotsList } from './admin-d1-audit.ts';
 import { queryDesyncEvents, queryScreenshotFrame, queryScreenshotImage } from './admin-d1-media.ts';
@@ -96,6 +96,21 @@ export function registerAdminRoutes(
     app.get(`/admin/api${suffix}`, wrapped);
     app.get(`/api/v2/admin${suffix}`, wrapped);
   };
+
+  const runR2Sweep = async (c: Context): Promise<Response> => {
+    const ip = extractClientIp(c.req.raw.headers, Boolean(deps.isProd), deps.trustedClientIpHeader);
+    const verdict = await guard.authorize(extractAdminBearer(c), ip, nowMs());
+    if (verdict === 'locked') return c.json({ error: 'Admin access temporarily locked' }, 429);
+    if (verdict === 'unauthorized') return c.json({ error: 'Unauthorized' }, 401);
+    if (!deps.db) return c.json({ error: 'Admin database not configured' }, 503);
+    if (!deps.krecBucket) return c.json({ error: 'R2 bucket not configured' }, 503);
+    const cron = createCloudflareCronDeps({ DB: deps.db, KREC_BUCKET: deps.krecBucket }, nowMs());
+    const result = await cron.r2OrphanSweep?.();
+    if (!result) return c.json({ error: 'R2 orphan sweep unavailable' }, 503);
+    return c.json(result, result.ok ? 200 : 500);
+  };
+  app.post('/admin/api/r2-orphan-sweep', runR2Sweep);
+  app.post('/api/v2/admin/r2-orphan-sweep', runR2Sweep);
 
   getAdmin('/stats', async (c, db) => {
     const [rooms, counts] = await Promise.all([deps.lobby.listAdminRooms(), queryAdminTableCounts(db)]);
