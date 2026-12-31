@@ -179,7 +179,10 @@ const mintSpecToken = (ctx: LobbyWsContext, pid: string) =>
     ctx.tokenSigningSecret,
   );
 
-type SpecAtt = Pick<RoomSocketAttachment, 'playerName' | 'sfuOnlyPreferred' | 'deviceType' | 'inputType' | 'clientIp'>;
+type SpecAtt = Pick<
+  RoomSocketAttachment,
+  'playerName' | 'sfuOnlyPreferred' | 'deviceType' | 'inputType' | 'trainingConsent' | 'clientIp'
+>;
 const specAtt = (connectionId: string, pid: string, extra: SpecAtt): RoomSocketAttachment => ({
   connectionId,
   pid,
@@ -189,6 +192,26 @@ const specAtt = (connectionId: string, pid: string, extra: SpecAtt): RoomSocketA
   joined: true,
   ...extra,
 });
+
+function profileOf(ctx: LobbyWsContext, att: RoomSocketAttachment, patch: Partial<PlayerProfile> = {}) {
+  const s = att.slot !== null ? ctx.room.seats[att.slot] : undefined;
+  const p = ctx.getPlayerProfile(att.pid);
+  const name = patch.name ?? s?.name ?? p?.name ?? att.playerName;
+  const sfuOnlyPreferred =
+    patch.sfuOnlyPreferred ?? s?.sfuOnlyPreferred ?? p?.sfuOnlyPreferred ?? att.sfuOnlyPreferred ?? false;
+  return {
+    name: name ?? 'Player',
+    hasName: name !== undefined,
+    sfuOnlyPreferred,
+    deviceType: patch.deviceType ?? s?.deviceType ?? p?.deviceType,
+    inputType: patch.inputType ?? s?.inputType ?? p?.inputType,
+    trainingConsent: patch.trainingConsent ?? s?.trainingConsent ?? p?.trainingConsent ?? att.trainingConsent,
+  };
+}
+function saveProfile(ctx: LobbyWsContext, att: RoomSocketAttachment, patch: Partial<PlayerProfile> = {}) {
+  const { hasName: _, ...next } = profileOf(ctx, att, patch);
+  return (ctx.setPlayerProfile(att.pid, next), next);
+}
 
 const wsErr = (code: string, message: string, broadcasts: readonly RoomBroadcastEvent[]): RoomWsOutcome =>
   ({ ok: false, error: message, reply: { type: 'error', code, message }, broadcasts }) as const;
@@ -273,6 +296,7 @@ export async function handleJoinWsMessage(
         sfuOnlyPreferred: msg.sfuOnlyPreferred,
         deviceType,
         inputType,
+        trainingConsent,
         clientIp: attachment?.clientIp,
       }),
     );
@@ -320,16 +344,8 @@ export async function handleLobbyWsMessage(ctx: LobbyWsContext, msg: LobbyClient
     if (!cleanName) return wsErr('BAD_MESSAGE', 'Player name cannot be empty', wakeBroadcasts);
     const res = room.setPlayerName(att.pid, cleanName, nowMs);
     if (!res.ok) return wsErr(res.code ?? 'SET_NAME_REJECTED', res.reason ?? 'Set name rejected', wakeBroadcasts);
-    const seat = att.slot !== null ? room.seats[att.slot] : undefined;
-    const prev = ctx.getPlayerProfile(att.pid);
-    const sfuOnlyPreferred = seat?.sfuOnlyPreferred ?? prev?.sfuOnlyPreferred ?? att.sfuOnlyPreferred ?? false;
-    ctx.setPlayerProfile(att.pid, {
-      name: cleanName,
-      sfuOnlyPreferred,
-      deviceType: seat?.deviceType ?? prev?.deviceType,
-      inputType: seat?.inputType ?? prev?.inputType,
-    });
-    ctx.setAttachment({ ...att, playerName: cleanName, sfuOnlyPreferred });
+    const { sfuOnlyPreferred, trainingConsent } = saveProfile(ctx, att, { name: cleanName });
+    ctx.setAttachment({ ...att, playerName: cleanName, sfuOnlyPreferred, trainingConsent });
     return commitView(ctx);
   }
 
@@ -337,15 +353,8 @@ export async function handleLobbyWsMessage(ctx: LobbyWsContext, msg: LobbyClient
     if (!seated) return wsErr('UNAUTHORIZED', 'Seated player required', wakeBroadcasts);
     const res = room.setSeatProfile(att.pid, undefined, msg.inputType, nowMs);
     if (!res.ok) return wsErr(res.code ?? 'SET_INPUT_TYPE_REJECTED', res.reason ?? 'Rejected', wakeBroadcasts);
-    const seat = att.slot !== null ? room.seats[att.slot] : undefined;
-    const prev = ctx.getPlayerProfile(att.pid);
-    ctx.setPlayerProfile(att.pid, {
-      name: seat?.name ?? prev?.name ?? att.playerName ?? 'Player',
-      sfuOnlyPreferred: seat?.sfuOnlyPreferred ?? prev?.sfuOnlyPreferred ?? att.sfuOnlyPreferred ?? false,
-      deviceType: seat?.deviceType ?? prev?.deviceType,
-      inputType: msg.inputType,
-    });
-    ctx.setAttachment({ ...att, inputType: msg.inputType });
+    const { trainingConsent } = saveProfile(ctx, att, { inputType: msg.inputType });
+    ctx.setAttachment({ ...att, inputType: msg.inputType, trainingConsent });
     return res.changed ? commitView(ctx) : buildRoomViewOutcome(ctx.viewOf(room), wakeBroadcasts);
   }
 
@@ -353,15 +362,7 @@ export async function handleLobbyWsMessage(ctx: LobbyWsContext, msg: LobbyClient
     if (!seated) return wsErr('UNAUTHORIZED', 'Seated player required', wakeBroadcasts);
     const res = room.setTrainingConsent(att.pid, msg.consent, nowMs);
     if (!res.ok) return wsErr(res.code ?? 'SET_TRAINING_CONSENT_REJECTED', res.reason ?? 'Rejected', wakeBroadcasts);
-    const seat = att.slot !== null ? room.seats[att.slot] : undefined;
-    const prev = ctx.getPlayerProfile(att.pid);
-    ctx.setPlayerProfile(att.pid, {
-      name: seat?.name ?? prev?.name ?? att.playerName ?? 'Player',
-      sfuOnlyPreferred: seat?.sfuOnlyPreferred ?? prev?.sfuOnlyPreferred ?? att.sfuOnlyPreferred ?? false,
-      deviceType: seat?.deviceType ?? prev?.deviceType,
-      inputType: seat?.inputType ?? prev?.inputType,
-      trainingConsent: msg.consent,
-    });
+    saveProfile(ctx, att, { trainingConsent: msg.consent });
     ctx.setAttachment({ ...att, trainingConsent: msg.consent });
     return res.changed ? commitView(ctx) : buildRoomViewOutcome(ctx.viewOf(room), wakeBroadcasts);
   }
@@ -444,6 +445,9 @@ export async function handleLobbyWsMessage(ctx: LobbyWsContext, msg: LobbyClient
     const cur = seated && att.slot !== null ? room.seats[att.slot] : undefined;
     const specName = !cur ? (room.spectators.get(att.pid)?.name ?? null) : null;
     const sfu = cur ? cur.sfuOnlyPreferred : (profile?.sfuOnlyPreferred ?? att.sfuOnlyPreferred ?? false);
+    const deviceType = cur?.deviceType ?? profile?.deviceType;
+    const inputType = cur?.inputType ?? profile?.inputType;
+    const prevConsent = cur?.trainingConsent ?? profile?.trainingConsent ?? att.trainingConsent;
     const res = room.claimSlot(
       att.pid,
       cur?.name ?? specName ?? profile?.name ?? 'Player',
@@ -453,10 +457,11 @@ export async function handleLobbyWsMessage(ctx: LobbyWsContext, msg: LobbyClient
       nowMs,
     );
     if (!res.ok || !res.seat) return wsErr(res.code ?? 'CLAIM_SLOT_REJECTED', res.reason ?? 'Rejected', wakeBroadcasts);
-    const deviceType = cur?.deviceType ?? profile?.deviceType;
-    const inputType = cur?.inputType ?? profile?.inputType;
     if (deviceType !== undefined || inputType !== undefined) {
       room.setSeatProfile(att.pid, deviceType, inputType, nowMs);
+    }
+    if (prevConsent !== undefined && res.seat.trainingConsent === undefined) {
+      room.setTrainingConsent(att.pid, prevConsent, nowMs);
     }
     if (!res.changed) return buildRoomViewOutcome(ctx.viewOf(room), wakeBroadcasts);
     ctx.pruneSfu();
@@ -466,30 +471,12 @@ export async function handleLobbyWsMessage(ctx: LobbyWsContext, msg: LobbyClient
   if (att.role !== 'player' && room.seats.some((s) => s.pid === att.pid)) {
     return wsErr('UNAUTHORIZED', 'Seat belongs to another connection', wakeBroadcasts);
   }
-  const prevSeat = seated && att.slot !== null ? room.seats[att.slot] : undefined;
-  const profile = ctx.getPlayerProfile(att.pid);
-  const playerName = prevSeat?.name ?? profile?.name ?? att.playerName;
-  const sfuOnlyPreferred = prevSeat?.sfuOnlyPreferred ?? profile?.sfuOnlyPreferred ?? att.sfuOnlyPreferred ?? false;
-  const prevDevice = prevSeat?.deviceType ?? profile?.deviceType;
-  const prevInput = prevSeat?.inputType ?? profile?.inputType;
+  const { hasName, ...saved } = profileOf(ctx, att);
   const res = room.releaseSlot(att.pid, connectionId, nowMs, att.clientIp);
   if (!res.ok) return wsErr(res.code ?? 'RELEASE_SLOT_REJECTED', res.reason ?? 'Rejected', wakeBroadcasts);
-  if (playerName) {
-    ctx.setPlayerProfile(att.pid, {
-      name: playerName,
-      sfuOnlyPreferred,
-      deviceType: prevDevice,
-      inputType: prevInput,
-    });
-  }
+  if (hasName) ctx.setPlayerProfile(att.pid, saved);
   ctx.setAttachment(
-    specAtt(connectionId, att.pid, {
-      playerName,
-      sfuOnlyPreferred,
-      deviceType: prevDevice,
-      inputType: prevInput,
-      clientIp: att.clientIp,
-    }),
+    specAtt(connectionId, att.pid, { ...saved, playerName: hasName ? saved.name : undefined, clientIp: att.clientIp }),
   );
   if (!res.changed) return buildRoomViewOutcome(ctx.viewOf(room), wakeBroadcasts);
   ctx.pruneSfu();

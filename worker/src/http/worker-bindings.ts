@@ -34,7 +34,6 @@ import { SfuCredentialBroker, type SfuBrokerConfig, type SfuProviderKind } from 
 import { hasAnyTurnEnv, sha256Hex, turnBrokerCacheKey } from '../sfu/turn-fallback.ts';
 import { DEFAULT_PUBLIC_STUN_URLS, SfuCredentialLimiter, TurnCredentialBroker } from '../sfu/turn.ts';
 import {
-  SlidingWindowLimiter,
   getIsolateFeedbackLimiter,
   getIsolateObservabilityLimiter,
   getIsolateRoomLookupLimiter,
@@ -42,13 +41,9 @@ import {
   getIsolateTrainingConsentLimiter,
   getIsolateUploadLimiter,
   resetIsolateRateLimitersForTest,
-  type WorkerRouteLimiters,
 } from './rate-limit.ts';
 import { createD1FeedbackSink, createD1StatsProvider } from './d1-feedback-stats.ts';
-import type { ObservabilityRouteDeps } from './observability-routes.ts';
-import type { OgPreviewRouteDeps } from './og-preview-routes.ts';
-import type { SiteRouteDeps } from './site-routes.ts';
-import type { TrainingRouteDeps } from './training-routes.ts';
+import type { WorkerAppDeps } from './http-primitives.ts';
 import {
   createCfRoomMatchAdapter,
   createCloudflareLobbyAdapter,
@@ -61,33 +56,7 @@ import {
 } from './api-schemas.ts';
 
 export { createInMemoryR2Bucket };
-
-export interface WorkerAppDeps extends SiteRouteDeps, TrainingRouteDeps, OgPreviewRouteDeps, ObservabilityRouteDeps {
-  readonly tokenSigningSecret: string;
-  readonly ipHashSalt: string;
-  readonly adminKey: string;
-  readonly isProd: boolean;
-  readonly rooms: RoomDirectoryAdapter;
-  readonly lobby: LobbyDirectoryAdapter;
-  readonly sfuBroker: SfuCredentialBroker;
-  readonly db?: D1DatabaseLike;
-  readonly krecBucket?: R2BucketLike;
-  readonly allowedWsOrigins?: readonly string[];
-  readonly allowedCorsOrigins?: readonly string[];
-  readonly trustedClientIpHeader?: string | undefined;
-  readonly assetsFetcher?: (request: Request) => Promise<Response>;
-  readonly nowMs?: () => number;
-  readonly uploadTokenTtlSec?: number;
-  readonly uploadLimiter?: SlidingWindowLimiter;
-  readonly uploadReadDeadlineMs?: number;
-  readonly adminMaxFailures?: number;
-  readonly adminLockoutMs?: number;
-  readonly adminGuard?: AdminAuthGuard;
-  readonly uploadIdempotencyCache?: Map<string, IssuedUploadRecord>;
-  readonly sfuCredentialLimiter?: SfuCredentialLimiter;
-  readonly routeLimiters?: WorkerRouteLimiters;
-  readonly maxRooms?: number;
-}
+export type { WorkerAppDeps };
 
 export interface CloudflareWorkerEnv {
   readonly TOKEN_SIGNING_SECRET?: string;

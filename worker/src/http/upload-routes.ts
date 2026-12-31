@@ -4,16 +4,23 @@ import { issueUploadToken, verifyReconnectToken, verifyUploadToken, type UploadC
 import { evaluateKrecUpload, sessionSaveObjectKey, type EvaluateKrecUploadOptions } from '../r2/lifecycles.ts';
 import { UploadTokenBodySchema, type IssuedUploadRecord } from './api-schemas.ts';
 import { isSafeR2Segment } from './admin-d1-shared.ts';
-import { isMissingTableMessage, readLimitedBytes } from './observability-schemas.ts';
+import {
+  RECEIPT_RE,
+  extractBearerToken,
+  isMissingTableMessage,
+  type UploadRouteDeps,
+  type WorkerAppDeps,
+} from './http-primitives.ts';
+import { readLimitedBytes } from './observability-schemas.ts';
 import { getIsolateUploadLimiter } from './rate-limit.ts';
-import { RECEIPT_RE } from './training-routes.ts';
 import {
   isMatchRetentionFlagged,
   persistUploadedArtifact,
   resolveActiveTrainingContributor,
 } from './upload-d1-store.ts';
-import type { WorkerAppDeps } from './worker-bindings.ts';
 import { parseStrictJson, validationErrorResponse } from './zod-middleware.ts';
+
+export { extractBearerToken, type UploadRouteDeps };
 
 const SESSION_SAVE_MAX_BYTES = 512 * 1024;
 const UPLOAD_READ_DEADLINE_MS = 15_000;
@@ -52,12 +59,6 @@ export interface UploadRoutesConfig {
   readonly uploadIdempotencyCache: Map<string, IssuedUploadRecord>;
 }
 
-/** Extracts a trimmed Bearer token from an Authorization header. */
-export function extractBearerToken(authHeader: string | undefined): string | null {
-  const tok = authHeader?.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
-  return tok.length > 0 ? tok : null;
-}
-
 /** Builds R2 lifecycle evaluation options scoped to the authenticated seat when training. */
 export function buildEvalOptions(
   body: EvalKrecBodyInput,
@@ -86,7 +87,7 @@ export function pruneExpiredUploadCache(cache: Map<string, IssuedUploadRecord>, 
   }
 }
 
-async function isLiveUploadConsentValid(deps: WorkerAppDeps, claims: UploadClaims): Promise<boolean> {
+async function isLiveUploadConsentValid(deps: UploadRouteDeps, claims: UploadClaims): Promise<boolean> {
   if (claims.lifecycle !== 'training' && claims.lifecycle !== 'shared') return true;
   if (claims.lifecycle === 'training' && claims.contributorId && deps.db) {
     try {
@@ -130,7 +131,7 @@ async function isLiveUploadConsentValid(deps: WorkerAppDeps, claims: UploadClaim
 /** Validates a signed upload token and stores an artifact payload into R2. */
 export async function handleArtifactUpload(
   c: Context,
-  deps: WorkerAppDeps,
+  deps: UploadRouteDeps,
   nowMs: () => number,
   pathKeyParam: string | null,
 ): Promise<Response> {

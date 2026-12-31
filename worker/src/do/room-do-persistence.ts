@@ -111,34 +111,28 @@ export function persistRoomState(
   passwordHash: string | null = null,
   passwordSalt: string | null = null,
 ): void {
+  const cols = sql.exec(`PRAGMA table_info(room_meta)`).toArray();
+  if (!cols.some((r) => r['name'] === 'started_at_ms'))
+    sql.exec(`ALTER TABLE room_meta ADD COLUMN started_at_ms INTEGER`);
+  if (!cols.some((r) => r['name'] === 'moderated_in_play_pids_json')) {
+    sql.exec(`ALTER TABLE room_meta ADD COLUMN moderated_in_play_pids_json TEXT NOT NULL DEFAULT '[]'`);
+  }
   sql.exec(
     `INSERT INTO room_meta (
-      id, room_id, room_version, mode, listed, has_password, capture_allowed,
-      room_owner_id, match_host_slot, attempt_id, delay, game_id, rom_sha256,
-      rom_name, rom_size, rom_sharing,
-      session_save_hash, state, updated_at_ms, engine_version, attempt_slots_json, sfu_provider
-    ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'v2', ?, ?)
+      id, room_id, room_version, mode, listed, has_password, capture_allowed, room_owner_id, match_host_slot,
+      attempt_id, delay, game_id, rom_sha256, rom_name, rom_size, rom_sharing, session_save_hash, state,
+      updated_at_ms, engine_version, attempt_slots_json, sfu_provider, started_at_ms, moderated_in_play_pids_json
+    ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'v2', ?, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET
-      room_id = excluded.room_id,
-      room_version = excluded.room_version,
-      mode = excluded.mode,
-      listed = excluded.listed,
-      has_password = excluded.has_password,
-      capture_allowed = excluded.capture_allowed,
-      room_owner_id = excluded.room_owner_id,
-      match_host_slot = excluded.match_host_slot,
-      attempt_id = excluded.attempt_id,
-      delay = excluded.delay,
-      game_id = excluded.game_id,
-      rom_sha256 = excluded.rom_sha256,
-      rom_name = excluded.rom_name,
-      rom_size = excluded.rom_size,
-      rom_sharing = excluded.rom_sharing,
-      session_save_hash = excluded.session_save_hash,
-      state = excluded.state,
-      updated_at_ms = excluded.updated_at_ms,
-      attempt_slots_json = excluded.attempt_slots_json,
-      sfu_provider = excluded.sfu_provider`,
+      room_id = excluded.room_id, room_version = excluded.room_version, mode = excluded.mode,
+      listed = excluded.listed, has_password = excluded.has_password, capture_allowed = excluded.capture_allowed,
+      room_owner_id = excluded.room_owner_id, match_host_slot = excluded.match_host_slot,
+      attempt_id = excluded.attempt_id, delay = excluded.delay, game_id = excluded.game_id,
+      rom_sha256 = excluded.rom_sha256, rom_name = excluded.rom_name, rom_size = excluded.rom_size,
+      rom_sharing = excluded.rom_sharing, session_save_hash = excluded.session_save_hash,
+      state = excluded.state, updated_at_ms = excluded.updated_at_ms,
+      attempt_slots_json = excluded.attempt_slots_json, sfu_provider = excluded.sfu_provider,
+      started_at_ms = excluded.started_at_ms, moderated_in_play_pids_json = excluded.moderated_in_play_pids_json`,
     room.roomId,
     room.roomVersion,
     room.mode,
@@ -159,6 +153,8 @@ export function persistRoomState(
     nowMs,
     room.attemptSlots !== null ? JSON.stringify(room.attemptSlots) : null,
     room.sfuProvider,
+    room.startedAtMs,
+    JSON.stringify(Array.from(room.moderatedInPlayPids)),
   );
 
   if (tableExists(sql, 'room_runtime_meta')) {
@@ -258,6 +254,7 @@ export function persistRoomState(
   }
   if (room.bannedPids.size > 0 || tableExists(sql, 'room_bans')) {
     sql.exec(`CREATE TABLE IF NOT EXISTS room_bans (pid TEXT PRIMARY KEY, banned_at_ms INTEGER NOT NULL)`);
+    sql.exec(`DELETE FROM room_bans`);
     for (const pid of room.bannedPids) {
       sql.exec(
         `INSERT INTO room_bans (pid, banned_at_ms) VALUES (?, ?) ON CONFLICT(pid) DO UPDATE SET banned_at_ms = excluded.banned_at_ms`,
@@ -298,12 +295,15 @@ export function loadPersistedRoomState(
 ): HydratedRoomState | null {
   if (!tableExists(sql, 'room_meta')) return null;
 
+  const hasStartedAt = tableHasColumn(sql, 'room_meta', 'started_at_ms');
+  const hasModerated = tableHasColumn(sql, 'room_meta', 'moderated_in_play_pids_json');
+  const extraCols = (hasStartedAt ? ', started_at_ms' : '') + (hasModerated ? ', moderated_in_play_pids_json' : '');
   const metaRows = sql
     .exec(
       `SELECT room_id, room_version, mode, listed, has_password, capture_allowed,
               room_owner_id, match_host_slot, attempt_id, delay, game_id, rom_sha256,
               rom_name, rom_size, rom_sharing,
-              session_save_hash, state, updated_at_ms, attempt_slots_json, sfu_provider
+              session_save_hash, state, updated_at_ms, attempt_slots_json, sfu_provider${extraCols}
          FROM room_meta
         WHERE id = 1`,
     )
@@ -339,6 +339,13 @@ export function loadPersistedRoomState(
   domain.sessionSaveHash = asString(meta.session_save_hash);
   domain.state = asRoomState(meta.state);
   domain.attemptSlots = parseNullableSlotArray(meta.attempt_slots_json);
+  domain.startedAtMs = hasStartedAt ? asNumber(meta.started_at_ms) : null;
+  if (hasModerated && typeof meta.moderated_in_play_pids_json === 'string') {
+    try {
+      const p: unknown = JSON.parse(meta.moderated_in_play_pids_json);
+      if (Array.isArray(p)) for (const v of p) if (typeof v === 'string' && v) domain.moderatedInPlayPids.add(v);
+    } catch {}
+  }
   domain.lastActivityMs = updatedAtMs;
   if (domain.state === 'lobby' && domain.attemptId > 0) domain.markAttemptEnded(domain.attemptId);
 
