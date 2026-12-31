@@ -1319,3 +1319,103 @@ def test_proxied_html_gets_the_public_host_json_and_upgrades_are_untouched():
     assert out["jsonBody"] == '{"url":"https://game.example/x"}'
     # A WebSocket upgrade (status 101) is passed through untouched.
     assert out["upgradeStatus"] == 101
+
+
+PROXY_ORIGIN_GUARD_HARNESS = r"""
+const worker = (await import(process.argv[1])).default;
+const calls = [];
+globalThis.fetch = async (req, init) => {
+  const target = req instanceof Request ? req.url : String(req);
+  const headers = req instanceof Request ? req.headers : new Headers((init && init.headers) || {});
+  calls.push({ target, origin: new URL(target).origin, auth: headers.get('X-KN-Proxy-Auth') });
+  return new Response('ok', { status: 200 });
+};
+const env = {
+  ORIGIN: 'https://game.example',
+  PROXY_SECRET: 's3cret',
+  ASSETS: { fetch: async () => new Response('asset', { status: 200 }) },
+};
+const ctx = { waitUntil: () => {} };
+const badPaths = [
+  '//attacker.example/x',
+  '/\\attacker.example/x',
+  '///attacker.example/x',
+  '//@attacker.example/x',
+  '/\\@attacker.example/x',
+  '/static/../..//attacker.example/x',
+];
+const bad = [];
+for (const path of badPaths) {
+  const before = calls.length;
+  const res = await worker.fetch(
+    new Request('https://kn.example' + path, { headers: { 'CF-Connecting-IP': '5.6.7.8' } }),
+    env,
+    ctx,
+  );
+  bad.push({ path, status: res.status, body: await res.text(), fetchCount: calls.length - before });
+}
+// Exercise raw pathname branches that WHATWG Request normalizes away:
+// literal '/\', leading '\', and a tab-stripped origin override that bypasses
+// the prefix check and is caught by target.origin !== expectedOrigin.
+const RealURL = globalThis.URL;
+const syntheticPathnames = new Map([
+  ['https://kn.example/raw-slash-backslash', '/\\attacker.example/x'],
+  ['https://kn.example/raw-leading-backslash', '\\attacker.example/x'],
+  ['https://kn.example/tab-bypass', '/\t/attacker.example/x'],
+]);
+class SyntheticURL extends RealURL {
+  constructor(input, base) {
+    super(input, base);
+    this._spoofPathname = syntheticPathnames.get(input) ?? null;
+  }
+  get pathname() {
+    return this._spoofPathname ?? super.pathname;
+  }
+}
+globalThis.URL = SyntheticURL;
+const synthetic = [];
+try {
+  for (const rawUrl of syntheticPathnames.keys()) {
+    const before = calls.length;
+    const res = await worker.fetch(
+      new Request(rawUrl, { headers: { 'CF-Connecting-IP': '5.6.7.8' } }),
+      env,
+      ctx,
+    );
+    synthetic.push({ path: rawUrl, status: res.status, body: await res.text(), fetchCount: calls.length - before });
+  }
+} finally {
+  globalThis.URL = RealURL;
+}
+// Positive control: a legitimate same-origin proxy path still reaches env.ORIGIN with auth.
+const controlRes = await worker.fetch(
+  new Request('https://kn.example/list', { headers: { 'CF-Connecting-IP': '5.6.7.8' } }),
+  env,
+  ctx,
+);
+console.log(JSON.stringify({ bad, synthetic, controlStatus: controlRes.status, calls }));
+"""
+
+
+def test_rejects_scheme_relative_and_backslash_proxy_paths():
+    """Scheme-relative, backslash, and origin-overriding proxy paths return 400
+    before forwardedHeaders() or fetch() so X-KN-Proxy-Auth never leaks."""
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node not installed")
+    res = subprocess.run(
+        [node, "--input-type=module", "-e", PROXY_ORIGIN_GUARD_HARNESS, WORKER.as_uri()],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert res.returncode == 0, res.stderr
+    out = json.loads(res.stdout)
+    for entry in out["bad"] + out["synthetic"]:
+        assert entry["status"] == 400, entry
+        assert entry["body"] == "Bad Request", entry
+        assert entry["fetchCount"] == 0, entry
+    assert out["controlStatus"] == 200
+    assert out["calls"] == [
+        {"target": "https://game.example/list", "origin": "https://game.example", "auth": "s3cret"}
+    ]

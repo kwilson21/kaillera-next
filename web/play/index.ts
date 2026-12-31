@@ -21,6 +21,7 @@ import type { MountedPlayApp, MountPlayV2Options } from './play-app-types.ts';
 import { mountPlayChromeRuntime, type PlayChromeRuntimeHandle } from './play-chrome-runtime.ts';
 import { PLAY_IDS } from './play-ids.ts';
 import { mountPlayMatchSaveRuntime } from './play-match-save-runtime.ts';
+import { createPlayRoomHub, disposeAll, syncRoomViewAll, syncStreamReady } from './play-room-hub.ts';
 import { bindPlayUiDom, PlayUiViewModel } from './play-ui.ts';
 import { readRoomPassword } from './room-password.ts';
 import { resolveSealFrontier } from './seal-sync.ts';
@@ -96,6 +97,7 @@ export async function mountPlayV2Dom(
     getReconnectToken: getTok,
   });
   const { coordinator, transfers } = playTransport;
+  const hub = createPlayRoomHub();
   let [audioMuted, lastStatsFrame, resyncCount, lastAttempt] = [false, 0, 0, 0];
   let [viewModel, controllerRef]: [PlayUiViewModel | null, PlaySessionController | null] = [null, null];
   let [wsClientRef, liveEmulator]: [RoomWsClient | null, LiveEmulatorHandle | null] = [null, null];
@@ -123,13 +125,11 @@ export async function mountPlayV2Dom(
   });
   let gamepadUi: ReturnType<typeof mountGamepadUiBinder> | null = null;
   const hostRomSync = hostRom.createHostRomRuntime(doc, () => wsClientRef, getPid);
-  const bye = (d?: { dispose(): void } | null) => d?.dispose();
-  const disposeActive = () =>
-    void [
-      [streamingRuntime, liveEmulator, connectGuards, gamepadUi, chromeRuntime].forEach(bye),
-      [s7BindersRef, observability, netsimDev, playTransport].forEach(bye),
-      ([streamingRuntime, liveEmulator, gamepadUi, s7BindersRef] = [null, null, null, null]),
-    ];
+  const disposeActive = (): void => {
+    disposeAll([streamingRuntime, liveEmulator, connectGuards, gamepadUi, chromeRuntime]);
+    disposeAll([s7BindersRef, observability, netsimDev, playTransport]);
+    [streamingRuntime, liveEmulator, gamepadUi, s7BindersRef] = [null, null, null, null];
+  };
   const { connectGuards, closedGuard, onWsError } = hostReturn.createPlayConnectionGuards({
     doc,
     launch,
@@ -179,28 +179,7 @@ export async function mountPlayV2Dom(
       void [chromeRuntime?.syncReconnecting(reconnecting), reconnecting && closedGuard.probe()],
     onJoined: (info) =>
       void [hostReturn.persistJoinedReturnTokens(launch.roomId, activePid, info), observability.onJoined()],
-    onRoomView: (view) => {
-      if (view.attemptId !== lastAttempt) [lastAttempt, resyncCount] = [view.attemptId, 0];
-      connectGuards.clearWsReconnectTimer();
-      connectGuards.syncOwnerGrace(view);
-      viewModel?.applyRoomView(view);
-      [observability, playTransport, matchSaveRuntime].forEach((t) => t.syncRoomView(view));
-      coordinator.syncRoomView(view, activePid);
-      hostRomSync.onRoomView(view);
-      liveEmulator?.applyRoomView(view);
-      streamingRuntime?.syncRoomView(view);
-      shellBinder?.syncFromRoomView(view, hostReturn.computeHasReadyRom(view, activePid, liveEmulator));
-      [chromeRuntime, s7BindersRef].forEach((t) => t?.syncRoomView(view));
-      hostSettingsBinder?.syncFromRoomView(view);
-      const canClaim = view.state === 'lobby' && isSpectator() && !watchOnly;
-      s3b.syncRoomRoster(slice3Binders.roster, view, activePid, canClaim, localHints);
-      gamepadUi?.vgpRuntime.syncSpectator(isSpectator());
-      gamepadUi?.sync();
-      s6BindersRef?.syncRoomMeta(view);
-      ensureSfuConnected(view);
-      playTransport.turnIce.syncRoomView(view);
-      if (view.sfuPeers) void transport.syncRemotePeers(view.sfuPeers);
-    },
+    onRoomView: (view) => hub.dispatchRoomView(view),
     onSealRequest: (req) =>
       void resolveSealFrontier({
         req,
@@ -234,6 +213,37 @@ export async function mountPlayV2Dom(
     flushAudio: () => audioRing.flush(),
     getViewModel: () => viewModel,
     onRestoredSnapshot: (rec) => void [observability.onRestoredSnapshot(), opts.onRestoredSnapshot?.(rec)],
+  });
+  hub.bindRoomViews({
+    state: (view) => {
+      if (view.attemptId !== lastAttempt) [lastAttempt, resyncCount] = [view.attemptId, 0];
+      connectGuards.clearWsReconnectTimer();
+      connectGuards.syncOwnerGrace(view);
+      viewModel?.applyRoomView(view);
+      observability.syncRoomView(view);
+    },
+    net: (view) => {
+      syncRoomViewAll(view, playTransport, matchSaveRuntime);
+      coordinator.syncRoomView(view, activePid);
+      hostRomSync.onRoomView(view);
+      liveEmulator?.applyRoomView(view);
+      streamingRuntime?.syncRoomView(view);
+    },
+    ui: (view) => {
+      shellBinder?.syncFromRoomView(view, hostReturn.computeHasReadyRom(view, activePid, liveEmulator));
+      syncRoomViewAll(view, chromeRuntime, s7BindersRef);
+      hostSettingsBinder?.syncFromRoomView(view);
+      const canClaim = view.state === 'lobby' && isSpectator() && !watchOnly;
+      s3b.syncRoomRoster(slice3Binders.roster, view, activePid, canClaim, localHints);
+      gamepadUi?.vgpRuntime.syncSpectator(isSpectator());
+      gamepadUi?.sync();
+      s6BindersRef?.syncRoomMeta(view);
+    },
+    'side-effect': (view) => {
+      ensureSfuConnected(view);
+      playTransport.turnIce.syncRoomView(view);
+      if (view.sfuPeers) void transport.syncRemotePeers(view.sfuPeers);
+    },
   });
   viewModel = new PlayUiViewModel({
     controller,
@@ -342,16 +352,7 @@ export async function mountPlayV2Dom(
     isNativePaused: () => liveEmulator?.isNativePaused?.() ?? false,
     onToast: (msg) => noticesBinder.showToast(msg, 'info'),
   }));
-  shellBinder = createShellBinder({
-    doc,
-    localPid: activePid,
-    soloRequested,
-    debugUi: launch.debugUi,
-    compatSupported: slice3Binders.support.verdict.supported || watchOnly,
-    origin,
-    roomCode: launch.roomId,
-    sfuProvider,
-    onCopyStatus: (msg) => reportCopyStatusToast(msg, (text) => viewModel?.setStatusMessage(text), noticesBinder),
+  hub.bindShellHub({
     onScreenChange: (s, l) => {
       void [noticesBinder.placeNotices(l), playSiteChrome?.feedback.syncVisibility(), chromeRuntime?.syncScreen(s)];
       void [gamepadUi?.vgpRuntime.syncScreen(s === 'playing', isSpectator()), gamepadUi?.sync()];
@@ -364,15 +365,22 @@ export async function mountPlayV2Dom(
     onGestureAudioUnlock: () => liveEmulator?.unlockAudioOnGesture?.(),
     getAudioState: () => liveEmulator?.getAudioState?.() ?? 'none',
     onWatchInstead: () => controllerRef?.sendReleaseSlot(),
-    navigate: opts.navigate,
-    onEndMatch: () =>
-      void [
-        observability.onEndMatch(),
-        chromeRuntime?.noteLocalEndMatch(),
-        matchSaveRuntime.clearSavedMatch(),
-        hostReturn.endHostAttemptIfActive(controller),
-      ],
+    onEndMatch: () => {
+      observability.onEndMatch();
+      chromeRuntime?.noteLocalEndMatch();
+      matchSaveRuntime.clearSavedMatch();
+      hostReturn.endHostAttemptIfActive(controller);
+    },
     onLeave: () => viewModel?.leaveRoom(),
+  });
+  const sbBase = { doc, localPid: activePid, soloRequested, debugUi: launch.debugUi, origin, roomCode: launch.roomId };
+  shellBinder = createShellBinder({
+    ...sbBase,
+    compatSupported: slice3Binders.support.verdict.supported || watchOnly,
+    sfuProvider,
+    navigate: opts.navigate,
+    onCopyStatus: (msg) => reportCopyStatusToast(msg, (text) => viewModel?.setStatusMessage(text), noticesBinder),
+    hub: hub.shell,
   });
   const shared = { doc, notices: noticesBinder, getShellBinder: () => shellBinder, getLocalPid: getPid };
   chromeRuntime = mountPlayChromeRuntime({
@@ -393,6 +401,26 @@ export async function mountPlayV2Dom(
   hostSettingsBinder = hostReturn.bindSettings(doc, opts.storage, shellBinder, getDelay, () => wsClientRef);
   const siteRest = { fetchImpl, localPid: activePid, getLatestView: () => controller.getLatestView() };
   playSiteChrome = s3b.mountPlaySiteChrome({ ...shared, ...siteRest });
+  hub.bindEmulatorHub({
+    toast: (msg, tone) => noticesBinder.showToast(msg, tone ?? 'info', 'audio'),
+    resyncPhaseChange: (phase) => chromeRuntime?.syncResyncPhase(phase),
+    nativePauseChange: (pause) => chromeRuntime?.syncNativePause(pause),
+    canvasReplaced: (c) =>
+      void [(hostCanvas = c), viewportBinder?.refresh(), streamingRuntime?.onHostCanvasReplaced(c)],
+    streamingGuest: (a, l, h) => streamingRuntime?.onStreamingGuest(a, l, h),
+    shellEvent: (event) => shellBinder?.dispatch(event),
+    ownRomHashed: (hashed) => shellBinder?.noteOwnRom(hashed, controller.getLatestView()),
+    previewToggle: (open) => shellBinder?.setPreviewOverlayOpen(open),
+    bootRetry: () => shellBinder?.noteBootRetry?.(controller.getLatestView()),
+    returnToLobby: () => hostReturn.onBootReturn(shellBinder, controller),
+    coreReady: () => streamingRuntime?.onCoreReady(),
+    resyncCompleted: () => void [(resyncCount += 1), viewModel?.dismissDesyncBanner()],
+    stats: (s) => {
+      lastStatsFrame = s.frame;
+      [s6BindersRef, s7Binders].forEach((b) => b?.syncStats(s));
+      matchSaveRuntime.onStats(s.frame);
+    },
+  });
   let viewportBinder: ViewportBinderHandle | null = null;
   const stage = doc.getElementById(PLAY_IDS.stage);
   if (typeof HTMLElement !== 'undefined' && stage instanceof HTMLElement) {
@@ -406,11 +434,7 @@ export async function mountPlayV2Dom(
       getAudioTrack: () => liveEmulator?.getAudioTrack() ?? null,
       onStatus: (msg) => viewModel?.setStatusMessage(msg),
       onUnmuteBannerChange: (open) => shellBinder?.dispatch({ type: 'SET_BANNER', key: 'unmutePrompt', open }),
-      onStreamReady: () =>
-        void [
-          shellBinder?.getState().screen === 'lobby' && shellBinder.dispatch({ type: 'MATCH_STARTED' }),
-          shellBinder && shellBinder.getState().screen !== 'playing' && shellBinder.dispatch({ type: 'CORE_READY' }),
-        ],
+      onStreamReady: () => syncStreamReady(shellBinder),
     });
     if (!watchOnly && inputSab && audioSab) {
       liveEmulator = mountLiveEmulator({
@@ -422,6 +446,7 @@ export async function mountPlayV2Dom(
         transport: netsimDev.transport,
         roomId: launch.roomId,
         soloRequested,
+        ...hub.emulatorMountProps(),
         isPlayerActive: () => soloRequested || !isSpectator(),
         storage: opts.storage ?? undefined,
         gamepadManager: gamepadUi.gamepadManager,
@@ -430,32 +455,15 @@ export async function mountPlayV2Dom(
           void [hostRomSync.noteLocalRom(r), s7Binders.setHostRom(r), matchSaveRuntime.onRomLoaded(r)],
         deferStartMatch: (r) => void (!s7Binders.deferUntilConsented('start-match', r) && r()),
         onStatus: (msg) => viewModel?.setStatusMessage(msg),
-        onToast: (msg, tone) => noticesBinder.showToast(msg, tone ?? 'info', 'audio'),
-        onResyncPhaseChange: (phase) => chromeRuntime?.syncResyncPhase(phase),
-        onNativePauseChange: (pause) => chromeRuntime?.syncNativePause(pause),
-        onCanvasReplaced: (c) =>
-          void [(hostCanvas = c), viewportBinder?.refresh(), streamingRuntime?.onHostCanvasReplaced(c)],
-        onStreamingGuest: (a, l, h) => streamingRuntime?.onStreamingGuest(a, l, h),
-        onShellEvent: (event) => shellBinder?.dispatch(event),
-        onOwnRomHashed: (hashed) => shellBinder?.noteOwnRom(hashed, controller.getLatestView()),
-        onPreviewToggle: (open) => shellBinder?.setPreviewOverlayOpen(open),
-        onBootRetry: () => shellBinder?.noteBootRetry?.(controller.getLatestView()),
-        onReturnToLobby: () => hostReturn.onBootReturn(shellBinder, controller),
         onRomLoadTimeout: () => {
           recoverShellWait(shellBinder, 'rom-hash-load');
         },
         startSealWait: (onDeadline, timeoutMs) => startShellWait('seal-report', onDeadline, timeoutMs),
         ...obsWire.buildEmulatorObservabilityHooks(observability, () => liveEmulator, {
-          onCoreReady: () => streamingRuntime?.onCoreReady(),
-          onResyncCompleted: () => void [(resyncCount += 1), viewModel?.dismissDesyncBanner()],
+          ...hub.emulatorObsHooks(),
           onBootRejected: (id) => {
             recoverShellWait(shellBinder, 'core-worker-boot-ready');
             shellBinder?.noteBootRejected(id);
-          },
-          onStats: (s) => {
-            lastStatsFrame = s.frame;
-            [s6BindersRef, s7Binders].forEach((b) => b?.syncStats(s));
-            matchSaveRuntime.onStats(s.frame);
           },
         }),
       });
@@ -466,21 +474,6 @@ export async function mountPlayV2Dom(
   else if (identityPlan.promptHostReturn)
     void [hostReturn.openHostReturnDialog(doc, shellBinder, true), closedGuard.probe()];
   else wsClient.connect();
-  const byeAll = () => {
-    ac.abort();
-    [unbindBeforeUnload, unsubUiBanners, unbindDom, disposeActive].forEach((f) => f());
-    slice3Binders.dispose();
-    [
-      playSiteChrome,
-      hostSettingsBinder,
-      matchSaveRuntime,
-      s6Binders,
-      shellBinder,
-      noticesBinder,
-      viewportBinder,
-    ].forEach(bye);
-    controller.close();
-  };
   return {
     viewModel,
     controller,
@@ -491,7 +484,14 @@ export async function mountPlayV2Dom(
     isAudioMuted: () => audioMuted,
     saveMatchCheckpoint: matchSaveRuntime.saveMatchCheckpoint,
     showFatalError: closedGuard.enterFatal,
-    dispose: byeAll,
+    dispose() {
+      ac.abort();
+      [unbindBeforeUnload, unsubUiBanners, unbindDom, disposeActive].forEach((f) => f());
+      slice3Binders.dispose();
+      disposeAll([playSiteChrome, hostSettingsBinder, matchSaveRuntime, s6Binders]);
+      disposeAll([shellBinder, noticesBinder, viewportBinder, hub]);
+      controller.close();
+    },
   };
 }
 

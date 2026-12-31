@@ -246,20 +246,18 @@ export class RollbackSession {
 
     const confirmed = this.tracker.getLocalConfirmedFrame();
     const frameAdv = currentFrame - confirmed;
-    if (frameAdv > MAX_VISIBLE_RB || inputTagEdge(currentFrame, this.delay) > confirmed) {
-      this.stats.edgeStalls += 1;
+    const isEdgeStall = frameAdv > MAX_VISIBLE_RB || inputTagEdge(currentFrame, this.delay) > confirmed;
+    const isHardThrottle =
+      !isEdgeStall &&
+      remotes.length > 0 &&
+      Boolean(this.ggpo.evaluate(this.tracker, remotes, currentFrame, this.delay).waitingSlots);
+    if (isEdgeStall || isHardThrottle) {
+      if (isEdgeStall) this.stats.edgeStalls += 1;
+      else this.stats.hardThrottles += 1;
       if (this.edgeStallStartedAtMs === null) this.edgeStallStartedAtMs = nowMs;
-      if (nowMs - this.edgeStallStartedAtMs >= this.edgeStallDeadlineMs) {
-        return 'stalled-timeout';
-      }
+      if (nowMs - this.edgeStallStartedAtMs >= this.edgeStallDeadlineMs) return 'stalled-timeout';
       this.handleStall(currentFrame, nowMs);
-      return 'stalled-edge';
-    }
-
-    if (remotes.length > 0 && this.ggpo.evaluate(this.tracker, remotes, currentFrame, this.delay).waitingSlots) {
-      this.stats.hardThrottles += 1;
-      this.handleStall(currentFrame, nowMs);
-      return 'throttled-hard';
+      return isEdgeStall ? 'stalled-edge' : 'throttled-hard';
     }
 
     this.edgeStallStartedAtMs = null;
