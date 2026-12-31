@@ -1,5 +1,6 @@
 Backport of mupen64plus-core 3984137fc0c44110f1ef876adb008885b05a6e18
 CVE-2025-9688: validate both operands before the buffer-length addition.
+Tightens `word > IS_BUFFER_SIZE - 0x20` to bound the `&is_viewer->data[0x20]` source read.
 Only path, comment and whitespace differ from the upstream fix.
 
 diff --git a/mupen64plus-core/src/device/cart/is_viewer.c b/mupen64plus-core/src/device/cart/is_viewer.c
@@ -14,7 +15,7 @@ index d352240..644eba7 100644
 -            if (is_viewer->buffer_pos + word > IS_BUFFER_SIZE)
 +            /* Check each operand before adding: CVE-2025-9688. */
 +            if (is_viewer->buffer_pos > IS_BUFFER_SIZE
-+                || word > IS_BUFFER_SIZE
++                || word > IS_BUFFER_SIZE - 0x20
 +                || is_viewer->buffer_pos + word > IS_BUFFER_SIZE)
              {
                  /* reset buffer */

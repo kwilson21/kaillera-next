@@ -82,14 +82,19 @@ int main(void) {
   assert(memcmp(viewer.output_buffer + IS_BUFFER_SIZE - 32, viewer.data + 0x20, 32) == 0);
   assert(warnings == 0);
 
+  poweron_is_viewer(&viewer);
+  memset(viewer.data + 0x20, 'b', IS_BUFFER_SIZE - 0x20U);
+  write_is_viewer(&viewer, 0x14, IS_BUFFER_SIZE - 0x20U, UINT32_MAX);
+  assert(viewer.buffer_pos == IS_BUFFER_SIZE - 0x20U && warnings == 0);
+  assert(memcmp(viewer.output_buffer, viewer.data + 0x20, IS_BUFFER_SIZE - 0x20U) == 0);
+
   /* Boundary and uint32 wraparound operand pairs that must all be rejected. */
   const uint32_t cases[][2] = {
-      {IS_BUFFER_SIZE, 1U},          {0U, IS_BUFFER_SIZE + 1U},
-      {IS_BUFFER_SIZE + 1U, 1U},     {1U, UINT32_MAX},
-      {0x100U, 0xffffff00U},         {0x100U, 0xfffffff0U},
-      {0x800U, 0xfffff800U},         {UINT32_MAX, 1U},
-      {UINT32_MAX, UINT32_MAX},      {0x80000000U, 0x80000000U},
-      {0x80000001U, 0x80000000U},
+      {0U, IS_BUFFER_SIZE - 0x20U + 1U}, {0U, IS_BUFFER_SIZE},
+      {IS_BUFFER_SIZE, 1U},              {0U, IS_BUFFER_SIZE + 1U},   {IS_BUFFER_SIZE + 1U, 1U},
+      {1U, UINT32_MAX},                  {0x100U, 0xffffff00U},       {0x100U, 0xfffffff0U},
+      {0x800U, 0xfffff800U},             {UINT32_MAX, 1U},              {UINT32_MAX, UINT32_MAX},
+      {0x80000000U, 0x80000000U},        {0x80000001U, 0x80000000U},
   };
   const size_t n = sizeof(cases) / sizeof(cases[0]);
   for (size_t i = 0; i < n; ++i) {
