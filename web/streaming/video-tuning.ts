@@ -1,4 +1,19 @@
-import type { SfuMediaSenderLike } from '../transport/sfu-adapter.ts';
+export interface VideoRtpEncodingParameters {
+  maxBitrate?: number | undefined;
+  maxFramerate?: number | undefined;
+  networkPriority?: 'very-low' | 'low' | 'medium' | 'high' | undefined;
+  scaleResolutionDownBy?: number | undefined;
+}
+
+export interface VideoRtpSendParameters {
+  encodings?: VideoRtpEncodingParameters[] | undefined;
+  degradationPreference?: 'maintain-framerate' | 'maintain-resolution' | 'balanced' | undefined;
+}
+
+export interface VideoMediaSenderLike {
+  getParameters?(): VideoRtpSendParameters;
+  setParameters?(params: VideoRtpSendParameters): Promise<void>;
+}
 
 export const VIDEO_MAX_BITRATE_BPS = 2_500_000;
 export const VIDEO_MAX_FRAMERATE = 60;
@@ -122,7 +137,7 @@ export function tuneVideoOfferSdp(sdp: string, kbps: number = VIDEO_BITRATE_CAP_
 }
 
 /** Applies 2.5 Mbps / 60 fps / high-priority / maintain-framerate sender parameters. */
-export async function tuneVideoSenderParameters(sender: SfuMediaSenderLike, scaleDownBy = 1): Promise<boolean> {
+export async function tuneVideoSenderParameters(sender: VideoMediaSenderLike, scaleDownBy = 1): Promise<boolean> {
   if (typeof sender.getParameters !== 'function' || typeof sender.setParameters !== 'function') return false;
   try {
     const params = sender.getParameters();

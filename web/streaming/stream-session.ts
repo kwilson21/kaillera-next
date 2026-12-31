@@ -1,7 +1,7 @@
 import { INPUT_WIRE_VERSION, MAX_PLAYERS } from '../../shared/constants.ts';
 import type { RoomView } from '../../shared/protocol/room-schemas.ts';
 import { NEUTRAL_INPUT, encodeInputPacket, inputsEqual, type N64Input } from '../../shared/protocol/wire-codec.ts';
-import { seatMaskOf } from '../play/attempt-plan.ts';
+import { seatMaskOf } from '../../shared/protocol/seat-mask.ts';
 import type { RemoteMediaStreamLike, StreamViewerHandle } from './stream-viewer.ts';
 
 export const DEFAULT_INPUT_RESEND_MS = 100;
