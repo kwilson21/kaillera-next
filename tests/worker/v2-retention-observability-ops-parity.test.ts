@@ -607,7 +607,7 @@ describe('P2 retention, observability, training withdrawal, TURN & ops parity', 
     });
     const { tok } = await setupRoom(app, harness);
 
-    // 'unhandled' client event must NOT flag match_retention; 'wasm-fail' MUST flag it
+    // 'unhandled' client event upserts normal retention (must NOT flag); 'wasm-fail' MUST flag it
     const unhandledRes = await app.request('https://p2.test/api/v2/observability/client-events', {
       method: 'POST',
       headers: { 'content-type': 'application/json', authorization: `Bearer ${tok}` },
@@ -617,7 +617,7 @@ describe('P2 retention, observability, training withdrawal, TURN & ops parity', 
       }),
     });
     assert.equal(unhandledRes.status, 201);
-    assert.equal(raw.prepare("SELECT tier FROM match_retention WHERE match_id = 'P2RM01-1'").get(), undefined);
+    assert.equal(raw.prepare("SELECT tier FROM match_retention WHERE match_id = 'P2RM01-1'").get()?.tier, 'normal');
 
     const wasmFailRes = await app.request('https://p2.test/api/v2/observability/client-events', {
       method: 'POST',

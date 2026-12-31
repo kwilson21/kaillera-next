@@ -49,6 +49,18 @@ import { parseStrictQuery, validationErrorResponse } from './zod-middleware.ts';
 export type { ObservabilityRouteContext, ObservabilityRouteDeps };
 
 const CRASH_EVENT_TYPES = new Set(['wasm-fail', 'webrtc-fail', 'crash', 'desync']);
+const touchMatchRetention = (
+  db: NonNullable<ObservabilityRouteContext['db']>,
+  matchId: string,
+  room: string,
+  nowSql: string,
+) =>
+  db
+    .prepare(
+      "INSERT INTO match_retention (match_id, room, created_at, tier, last_touched_at) VALUES (?, ?, ?, 'normal', ?) ON CONFLICT(match_id) DO UPDATE SET last_touched_at = excluded.last_touched_at",
+    )
+    .bind(matchId, room, nowSql, nowSql)
+    .run();
 
 export function registerObservabilityRoutes(app: Hono, deps: ObservabilityRouteContext, nowMs: () => number): void {
   const isProd = Boolean(deps.isProd);
@@ -292,12 +304,18 @@ export function registerObservabilityRoutes(app: Hono, deps: ObservabilityRouteC
           .bind(evType, message, metaJson, body.roomId, slot, ipHash, ua, createdSql)
           .run();
 
-        if (CRASH_EVENT_TYPES.has(evType)) {
-          const matchId =
-            item.matchId ?? (metaObj && typeof metaObj['match_id'] === 'string' ? metaObj['match_id'] : null);
-          if (matchId) await flagMatchRetention(deps.db, matchId, body.roomId, nowSql, now);
-        }
+        const matchId =
+          item.matchId ?? (metaObj && typeof metaObj['match_id'] === 'string' ? metaObj['match_id'] : null);
+        if (matchId && CRASH_EVENT_TYPES.has(evType))
+          await flagMatchRetention(deps.db, matchId, body.roomId, nowSql, now);
+        else if (matchId) await touchMatchRetention(deps.db, matchId, body.roomId, nowSql);
       }
+      await deps.db
+        .prepare(
+          "DELETE FROM client_events WHERE (meta IS NULL OR NOT json_valid(meta) OR json_extract(meta, '$.match_id') IS NULL) AND created_at <= ?",
+        )
+        .bind(toSqliteUtc(now - 7 * 86_400_000))
+        .run();
       return c.json({ ok: true, count: body.events.length }, 201);
     } catch (err) {
       return dbUnavailableOrThrow(c, err instanceof Error ? err : String(err));
@@ -360,6 +378,7 @@ export function registerObservabilityRoutes(app: Hono, deps: ObservabilityRouteC
           diagnosis,
         )
         .run();
+      await touchMatchRetention(deps.db, body.matchId, body.roomId, nowSql);
       return c.json({ ok: true, matchId: body.matchId }, 200);
     } catch (err) {
       return dbUnavailableOrThrow(c, err instanceof Error ? err : String(err));
@@ -468,6 +487,7 @@ export function registerObservabilityRoutes(app: Hono, deps: ObservabilityRouteC
         }
         throw putErr;
       }
+      await touchMatchRetention(deps.db, matchId, roomId, toSqliteUtc(now));
       return c.json({ ok: true, blobKey, size: jpegBytes.byteLength, slot: auth.slot, frame }, 201);
     } catch (err) {
       return dbUnavailableOrThrow(c, err instanceof Error ? err : String(err));
