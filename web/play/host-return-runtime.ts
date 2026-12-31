@@ -31,10 +31,17 @@ const rw = (local: boolean, key: string, val?: string | null): string | null => 
   } catch {}
   return null;
 };
+const clearMatchingLocal = (key: string, pid?: string | null): void => {
+  const raw = rw(true, key);
+  if (!raw) return;
+  const storedPid = tokenClaims(raw)?.pid;
+  if (pid && storedPid && storedPid !== pid) return;
+  rw(true, key, null);
+};
 export function clearRoomReturnTokens(roomId: string, pid?: string | null): void {
-  rw(true, hostKey(roomId), null);
-  rw(true, pKey(roomId), null);
-  if (pid) rw(true, pKey(roomId, pid), null);
+  clearMatchingLocal(hostKey(roomId), pid);
+  clearMatchingLocal(pKey(roomId), pid);
+  if (pid) clearMatchingLocal(pKey(roomId, pid), pid);
   rw(false, tokKey(roomId), null);
   writeRoomPassword(roomId, undefined);
 }
@@ -57,7 +64,14 @@ export function stripReturnParamsFromLocation(): void {
   } catch {}
 }
 export function resolveInitialIdentityPlan(search: string, launch: PlayLaunchParams, solo: boolean) {
+  let savedHost: SavedSeat | null = null;
   const hasPid = new URLSearchParams(search).has('pid');
+  if (launch.role === 'spectator') {
+    const storedPid = rw(false, PID_KEY);
+    const pid =
+      hasPid || (launch.pid && launch.pid !== storedPid) ? launch.pid : `p-${Math.random().toString(36).slice(2, 10)}`;
+    return { pid, initialToken: null, savedHost, missingReturnError: null, promptHostReturn: false };
+  }
   const tabPid = hasPid ? launch.pid : rw(false, PID_KEY) || launch.pid;
   if (!hasPid) rw(false, PID_KEY, tabPid);
   const ret = (s: SavedSeat | null, missingReturnError: string | null, promptHostReturn = false) => ({
@@ -67,8 +81,7 @@ export function resolveInitialIdentityPlan(search: string, launch: PlayLaunchPar
     missingReturnError,
     promptHostReturn,
   });
-  let savedHost: SavedSeat | null = null;
-  if (solo || launch.role === 'spectator') return ret(null, null, false);
+  if (solo) return ret(null, null, false);
   savedHost = readSeat(launch.roomId, rw(true, hostKey(launch.roomId)));
   const rp = launch.returnPlayer;
   if (rp) {
