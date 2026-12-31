@@ -119,14 +119,41 @@ export function registerRoomMatchesRoutes(
   app.get('/api/v2/rooms/:roomId/matches', async (c) => {
     const idCheck = RoomIdSchema.safeParse(c.req.param('roomId'));
     if (!idCheck.success) return c.json({ error: 'Invalid roomId' }, 400);
+    const roomId = idCheck.data;
+    const now = nowMs();
     const lookup = await lookupWithMissGuard(
       extractClientIp(c.req.raw.headers, deps.isProd, deps.trustedClientIpHeader),
-      nowMs(),
+      now,
       routeLimiters,
-      () => deps.rooms.getRoomMatches(idCheck.data),
+      async () => {
+        const view = await deps.rooms.getRoomView(roomId);
+        if (!view) return null;
+        if (view.hasPassword || !view.listed) return { privateRoom: true as const, matches: null };
+        const matches = await deps.rooms.getRoomMatches(roomId);
+        return matches ? { privateRoom: false as const, matches } : null;
+      },
     );
     if (!lookup.ok) return lookup.response;
-    return c.json(RoomMatchesResponseSchema.parse({ roomId: idCheck.data, matches: lookup.view }), 200);
+    let matches = lookup.view.matches;
+    if (lookup.view.privateRoom) {
+      const tok = extractBearerToken(c.req.header('authorization'));
+      if (!tok) return c.json({ error: 'Bearer token required' }, 401);
+      const sec = Math.floor(now / 1000);
+      const rc = await verifyReconnectToken(tok, deps.tokenSigningSecret, sec);
+      const sc = rc === null ? await verifySpectatorSfuToken(tok, deps.tokenSigningSecret, sec) : null;
+      if (!rc && !sc) return c.json({ error: 'Invalid or expired auth token' }, 401);
+      if ((rc ?? sc)!.roomId !== roomId) return c.json({ error: 'Token roomId mismatch' }, 403);
+      const member = await deps.rooms.verifyMatchMember(
+        roomId,
+        rc
+          ? { pid: rc.pid, seatGeneration: rc.seatGeneration, tokenAttemptId: rc.attemptId }
+          : { spectatorPid: sc!.pid, tokenAttemptId: sc!.attemptId },
+      );
+      if (!member.ok) return c.json({ error: member.reason ?? 'Forbidden' }, memberErrStatus(member.reason));
+      matches = await deps.rooms.getRoomMatches(roomId);
+      if (!matches) return c.json({ error: 'Room not found' }, 404);
+    }
+    return c.json(RoomMatchesResponseSchema.parse({ roomId, matches }), 200);
   });
 
   app.post('/api/v2/rooms/:roomId/matches/:attemptId/krec', async (c) => {
