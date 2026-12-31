@@ -42,8 +42,8 @@ import {
   type ObservabilityRouteDeps,
 } from './observability-schemas.ts';
 import { parseJpegDimensions } from './og-preview-routes.ts';
+import { extractBearerToken } from './http-primitives.ts';
 import { getIsolateObservabilityLimiter } from './rate-limit.ts';
-import { extractBearerToken } from './upload-routes.ts';
 import { parseStrictQuery, validationErrorResponse } from './zod-middleware.ts';
 
 export type { ObservabilityRouteContext, ObservabilityRouteDeps };

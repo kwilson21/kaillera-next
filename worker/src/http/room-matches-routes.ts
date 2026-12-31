@@ -6,7 +6,8 @@ import { extractClientIp } from '../auth/client-ip.ts';
 import { verifyReconnectToken, verifySpectatorSfuToken, type UploadClaims } from '../auth/tokens.ts';
 import { evaluateKrecUpload } from '../r2/lifecycles.ts';
 import { isSafeR2Segment } from './admin-d1-shared.ts';
-import { isMissingTableMessage, readLimitedBytes } from './observability-schemas.ts';
+import { extractBearerToken, isMissingTableMessage, type RoomMatchesRouteDeps } from './http-primitives.ts';
+import { readLimitedBytes } from './observability-schemas.ts';
 import {
   getIsolateUploadLimiter,
   lookupWithMissGuard,
@@ -14,8 +15,6 @@ import {
   type WorkerRouteLimiters,
 } from './rate-limit.ts';
 import { cleanupRejectedR2Object, persistUploadedArtifact } from './upload-d1-store.ts';
-import { extractBearerToken } from './upload-routes.ts';
-import type { WorkerAppDeps } from './worker-bindings.ts';
 
 export { parseUploadedKrecMetadata };
 
@@ -73,7 +72,7 @@ function parsePositiveAttemptId(raw: string): number | null {
   return Number.isSafeInteger(n) && n >= 1 && n <= 0xffffffff ? n : null;
 }
 
-async function cleanupMidFlightUpload(deps: WorkerAppDeps, objectKey: string, nowIso: string): Promise<void> {
+async function cleanupMidFlightUpload(deps: RoomMatchesRouteDeps, objectKey: string, nowIso: string): Promise<void> {
   if (deps.db && deps.krecBucket) {
     await cleanupRejectedR2Object(deps.db, deps.krecBucket, objectKey, nowIso);
     try {
@@ -110,7 +109,7 @@ function krecRejectResponse(
 /** Registers room match listing & per-match `.krec` upload/download routes. */
 export function registerRoomMatchesRoutes(
   app: Hono,
-  deps: WorkerAppDeps,
+  deps: RoomMatchesRouteDeps,
   nowMs: () => number,
   routeLimiters: WorkerRouteLimiters,
 ): void {

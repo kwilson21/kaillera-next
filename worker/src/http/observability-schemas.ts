@@ -5,9 +5,10 @@ import { extractClientIp } from '../auth/client-ip.ts';
 import { verifyReconnectToken } from '../auth/tokens.ts';
 import type { D1DatabaseLike, R2BucketLike } from '../cron/cf-adapters.ts';
 import type { SqlValue } from '../do/do-schema.ts';
+import { extractBearerToken, isMissingTableMessage, type ObservabilityRouteDeps } from './http-primitives.ts';
 import type { RoomDirectoryAdapter } from './api-schemas.ts';
-import { SlidingWindowLimiter } from './rate-limit.ts';
-import { extractBearerToken } from './upload-routes.ts';
+
+export { isMissingTableMessage, type ObservabilityRouteDeps };
 
 export const OBSERVABILITY_MAX_JSON_DEPTH = 12;
 export const OBSERVABILITY_READ_DEADLINE_MS = 5_000;
@@ -164,13 +165,6 @@ export const ScreenshotJsonBodySchema = z
   })
   .strict();
 
-export interface ObservabilityRouteDeps {
-  readonly isProd?: boolean;
-  readonly trustedClientIpHeader?: string | undefined;
-  readonly observabilityLimiter?: SlidingWindowLimiter;
-  readonly observabilityReadDeadlineMs?: number;
-}
-
 export interface ObservabilityRouteContext extends ObservabilityRouteDeps {
   readonly tokenSigningSecret: string;
   readonly ipHashSalt: string;
@@ -271,10 +265,6 @@ export async function parseLimitedStrictJson<T>(
     return { ok: false, status: 400, error: 'Schema validation failed', issues };
   }
   return { ok: true, data: parsed.data };
-}
-
-export function isMissingTableMessage(message: string): boolean {
-  return /no such table/i.test(message);
 }
 
 export function obsClientIp(c: Context, isProd = false, trustedHeader?: string | null): string {
