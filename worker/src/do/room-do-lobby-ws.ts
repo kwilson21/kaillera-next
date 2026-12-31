@@ -135,26 +135,49 @@ export function restoreLobbySocketAttachment(
   }
 }
 
-const specAtt = (
-  connectionId: string,
-  pid: string,
-  playerName: string | undefined,
-  sfuOnlyPreferred: boolean,
-  deviceType?: DeviceType | undefined,
-  inputType?: InputType | undefined,
-  clientIp?: string | undefined,
-): RoomSocketAttachment => ({
+const PW_WIN_MS = 300_000;
+const PW_FAILS = new WeakMap<RoomDomain, Map<string, { fails: number; winMs: number; lockMs: number }>>();
+function checkPwThrottle(room: RoomDomain, key: string, nowMs: number): boolean {
+  const cur = PW_FAILS.get(room)?.get(key);
+  if (cur && nowMs < cur.lockMs) return true;
+  if (cur && nowMs - cur.winMs >= PW_WIN_MS) PW_FAILS.get(room)?.delete(key);
+  return false;
+}
+function recordPwAttempt(room: RoomDomain, key: string, nowMs: number, ok: boolean): void {
+  let map = PW_FAILS.get(room);
+  if (ok) return void map?.delete(key);
+  if (!map) PW_FAILS.set(room, (map = new Map()));
+  const cur = map.get(key);
+  if (!cur && map.size >= 256) {
+    for (const [k, v] of map) if (nowMs >= v.lockMs && nowMs - v.winMs >= PW_WIN_MS) map.delete(k);
+    if (map.size >= 256) map.delete(map.keys().next().value ?? '');
+  }
+  const inWin = cur !== undefined && nowMs - cur.winMs < PW_WIN_MS;
+  const fails = inWin ? cur.fails + 1 : 1;
+  map.set(key, { fails, winMs: inWin ? cur.winMs : nowMs, lockMs: fails >= 5 ? nowMs + PW_WIN_MS : 0 });
+}
+
+const mintSpecToken = (ctx: LobbyWsContext, pid: string) =>
+  issueSpectatorSfuToken(
+    {
+      kind: 'spectator-sfu',
+      roomId: ctx.room.roomId,
+      pid,
+      attemptId: 0,
+      exp: Math.floor(ctx.nowMs / 1000) + ctx.reconnectTokenTtlSec,
+    },
+    ctx.tokenSigningSecret,
+  );
+
+type SpecAtt = Pick<RoomSocketAttachment, 'playerName' | 'sfuOnlyPreferred' | 'deviceType' | 'inputType' | 'clientIp'>;
+const specAtt = (connectionId: string, pid: string, extra: SpecAtt): RoomSocketAttachment => ({
   connectionId,
   pid,
   role: 'spectator',
   slot: null,
   seatGeneration: 0,
   joined: true,
-  playerName,
-  sfuOnlyPreferred,
-  deviceType,
-  inputType,
-  clientIp,
+  ...extra,
 });
 
 const wsErr = (code: string, message: string, broadcasts: readonly RoomBroadcastEvent[]): RoomWsOutcome =>
@@ -213,12 +236,16 @@ export async function handleJoinWsMessage(
         ? (await validateJoinReconnectToken(room, msg.pid, msg.reconnectToken, ctx.tokenSigningSecret, nowMs)).ok
         : false;
     if (!validReconnect) {
+      const ipKey = attachment?.clientIp || connectionId;
+      if (checkPwThrottle(room, ipKey, nowMs))
+        return wsErr('RATE_LIMITED', 'Too many failed password attempts; try again later', wakeBroadcasts);
       const pwOk =
         ctx.passwordHash !== null &&
         ctx.passwordSalt !== null &&
         typeof msg.password === 'string' &&
         msg.password.length > 0 &&
         (await verifyRoomPassword(msg.password, ctx.passwordHash, ctx.passwordSalt));
+      recordPwAttempt(room, ipKey, nowMs, pwOk);
       if (!pwOk) return wsErr('INVALID_PASSWORD', 'Room password required or incorrect', wakeBroadcasts);
     }
   }
@@ -241,26 +268,15 @@ export async function handleJoinWsMessage(
     if (!specJoin.ok)
       return wsErr(specJoin.code ?? 'JOIN_REJECTED', specJoin.reason ?? 'Join rejected', wakeBroadcasts);
     ctx.setAttachment(
-      specAtt(
-        connectionId,
-        msg.pid,
-        specName ?? undefined,
-        msg.sfuOnlyPreferred,
+      specAtt(connectionId, msg.pid, {
+        playerName: specName ?? undefined,
+        sfuOnlyPreferred: msg.sfuOnlyPreferred,
         deviceType,
         inputType,
-        attachment?.clientIp,
-      ),
+        clientIp: attachment?.clientIp,
+      }),
     );
-    const spectatorToken = await issueSpectatorSfuToken(
-      {
-        kind: 'spectator-sfu',
-        roomId: room.roomId,
-        pid: msg.pid,
-        attemptId: 0,
-        exp: Math.floor(nowMs / 1000) + ctx.reconnectTokenTtlSec,
-      },
-      ctx.tokenSigningSecret,
-    );
+    const spectatorToken = await mintSpecToken(ctx, msg.pid);
     await ctx.commitAndPublish(nowMs, false);
     return buildJoinedOutcome(ctx.viewOf(room), wakeBroadcasts, 'spectator', null, 0, null, spectatorToken);
   }
@@ -466,19 +482,18 @@ export async function handleLobbyWsMessage(ctx: LobbyWsContext, msg: LobbyClient
       inputType: prevInput,
     });
   }
-  ctx.setAttachment(specAtt(connectionId, att.pid, playerName, sfuOnlyPreferred, prevDevice, prevInput, att.clientIp));
+  ctx.setAttachment(
+    specAtt(connectionId, att.pid, {
+      playerName,
+      sfuOnlyPreferred,
+      deviceType: prevDevice,
+      inputType: prevInput,
+      clientIp: att.clientIp,
+    }),
+  );
   if (!res.changed) return buildRoomViewOutcome(ctx.viewOf(room), wakeBroadcasts);
   ctx.pruneSfu();
-  const spectatorToken = await issueSpectatorSfuToken(
-    {
-      kind: 'spectator-sfu',
-      roomId: room.roomId,
-      pid: att.pid,
-      attemptId: 0,
-      exp: Math.floor(nowMs / 1000) + ctx.reconnectTokenTtlSec,
-    },
-    ctx.tokenSigningSecret,
-  );
+  const spectatorToken = await mintSpecToken(ctx, att.pid);
   await ctx.commitAndPublish(nowMs, false);
   return buildRoomViewOutcome(ctx.viewOf(room), wakeBroadcasts, spectatorToken);
 }

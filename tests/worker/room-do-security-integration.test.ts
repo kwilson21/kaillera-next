@@ -5,6 +5,7 @@ import { z } from 'zod';
 import { DISCONNECT_GRACE_S, LOBBY_OWNER_GRACE_S, SILENT_ROOM_GRACE_S, WIRE_VERSION } from '../../shared/constants.ts';
 import type { D1DatabaseLike, D1PreparedStatementLike } from '../../worker/src/cron/cf-adapters.ts';
 import type { PortableSqlStorage, SqlRow, SqlValue } from '../../worker/src/do/do-schema.ts';
+import { hashRoomPassword } from '../../worker/src/auth/password.ts';
 import { LobbyDOController } from '../../worker/src/do/lobby-do.ts';
 import {
   LOBBY_HEARTBEAT_INTERVAL_MS,
@@ -1325,5 +1326,130 @@ describe('PR #544 Codex Review Fixes (All 19 Findings)', () => {
         { roomId: 'PUB01', listed: true },
       ],
     );
+  });
+
+  it('SEC-002 & SEC-003a: gates broadcasts on joined auth and closes >16 KiB WS frames before JSON.parse', async () => {
+    const { ns, instances, acceptedSockets } = createFakeRoomDoNamespace(SIGN_SECRET);
+    const stub = ns.get(ns.idFromName('AUTHBC1'));
+    await stub.fetch(
+      new Request('https://room.internal/allocate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          roomId: 'AUTHBC1',
+          roomName: 'Auth BC',
+          mode: 'rollback',
+          listed: true,
+          hasPassword: false,
+          captureAllowed: false,
+        }),
+      }),
+    );
+    const roomDo = instances.get('AUTHBC1')!;
+    const attBase = { role: 'player' as const, slot: null, seatGeneration: 0 };
+    const unjoined = makeMockSocket();
+    unjoined.serializeAttachment?.({ ...attBase, connectionId: 'c-u', pid: '', joined: false });
+    const noPid = makeMockSocket();
+    noPid.serializeAttachment?.({ ...attBase, connectionId: 'c-n', pid: '', joined: true });
+    const noAtt = makeMockSocket();
+    const joined = makeMockSocket();
+    acceptedSockets.push(unjoined, noPid, noAtt, joined);
+    await roomDo.webSocketMessage(
+      joined,
+      JSON.stringify({
+        type: 'join',
+        wireVersion: WIRE_VERSION,
+        pid: 'p1',
+        name: 'Alice',
+        role: 'player',
+        sfuOnlyPreferred: false,
+        capabilities: [],
+      }),
+    );
+    joined.sent.length = 0;
+    await roomDo.webSocketMessage(joined, JSON.stringify({ type: 'rom-ready', ready: true, sha256: SHA }));
+    assert.equal(unjoined.sent.length, 0);
+    assert.equal(noPid.sent.length, 0);
+    assert.equal(noAtt.sent.length, 0);
+    assert.ok(joined.sent.some((m) => m.includes('"type":"room-view"')));
+
+    const origParse = JSON.parse;
+    let parseCalls = 0;
+    JSON.parse = (...args: Parameters<typeof JSON.parse>) => {
+      parseCalls += 1;
+      return origParse(...args);
+    };
+    try {
+      for (const payload of ['a'.repeat(16_385), 'é'.repeat(9_000), new ArrayBuffer(16_385)]) {
+        const closed: Array<{ code: number | undefined; reason: string | undefined }> = [];
+        const ws: MockSocket = {
+          ...makeMockSocket(),
+          close: (code?: number, reason?: string) => {
+            closed.push({ code, reason });
+          },
+        };
+        await roomDo.webSocketMessage(ws, payload);
+        assert.deepEqual(closed, [{ code: 1009, reason: 'Message too large' }]);
+        assert.equal(ws.sent.length, 0);
+        assert.equal(parseCalls, 0);
+      }
+    } finally {
+      JSON.parse = origParse;
+    }
+  });
+
+  it('SEC-003b: throttles failed room password joins per IP for 5m without invoking PBKDF2 while locked out', async () => {
+    const digest = await hashRoomPassword('correct-horse');
+    const ctrl = new RoomDOController({ tokenSigningSecret: SIGN_SECRET });
+    let clockMs = 10_000;
+    await ctrl.allocateRoom({
+      roomId: 'THROT1',
+      roomName: 'Throttle',
+      mode: 'rollback',
+      listed: false,
+      hasPassword: true,
+      captureAllowed: false,
+      passwordHash: digest.hashHex,
+      passwordSalt: digest.saltHex,
+      nowMs: clockMs,
+    });
+    const join = (pid: string, password: string) => ({
+      type: 'join' as const,
+      wireVersion: 2 as const,
+      pid,
+      name: pid,
+      role: 'player' as const,
+      sfuOnlyPreferred: false,
+      capabilities: [],
+      password,
+    });
+    const origDerive = crypto.subtle.deriveBits.bind(crypto.subtle);
+    let deriveCalls = 0;
+    crypto.subtle.deriveBits = (...args: Parameters<typeof crypto.subtle.deriveBits>) => {
+      deriveCalls += 1;
+      return origDerive(...args);
+    };
+    try {
+      for (let i = 1; i <= 5; i += 1) {
+        const res = await ctrl.handleWsMessage(`c-${i}`, join(`p${i}`, 'wrong'), clockMs + i, '203.0.113.10');
+        assert.equal(res.ok, false);
+        assert.equal(res.reply.code, 'INVALID_PASSWORD');
+      }
+      assert.equal(deriveCalls, 5);
+      deriveCalls = 0;
+      const locked = await ctrl.handleWsMessage('c-6', join('p6', 'correct-horse'), clockMs + 6, '203.0.113.10');
+      assert.equal(locked.ok, false);
+      assert.equal(locked.reply.code, 'RATE_LIMITED');
+      assert.equal(deriveCalls, 0);
+      assert.equal(
+        (await ctrl.handleWsMessage('c-other', join('po', 'correct-horse'), clockMs + 7, '203.0.113.20')).ok,
+        true,
+      );
+      assert.equal(deriveCalls, 1);
+      clockMs += 300_005;
+      assert.equal((await ctrl.handleWsMessage('c-7', join('p7', 'correct-horse'), clockMs, '203.0.113.10')).ok, true);
+    } finally {
+      crypto.subtle.deriveBits = origDerive;
+    }
   });
 });
