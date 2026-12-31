@@ -8,7 +8,7 @@
     "test:core": "node --test tests/core/core-abi-and-harnesses.test.mjs",
     "fmt": "oxfmt \"**/*.{js,mjs,mts,ts,css,json,jsonc,yaml,yml,html}\"",
     "fmt:check": "oxfmt --check \"**/*.{js,mjs,mts,ts,css,json,jsonc,yaml,yml,html}\"",
-    "lint": "oxlint web/static web/src web/audio web/demo web/input web/netcode web/play web/transport web/workers shared worker deploy/static tests scripts",
+    "lint": "oxlint web/static web/src web/audio web/demo web/input web/netcode web/play web/transport web/workers web/lobby web/join web/landing web/site web/admin web/streaming web/ui shared worker deploy/static tests scripts",
     "protocol": "uv run --directory server --frozen --extra dev python ../scripts/gen_protocol.py",
     "protocol:check": "uv run --directory server --frozen --extra dev python ../scripts/gen_protocol.py --check",
     "gov:check": "node scripts/check-governance.ts",
