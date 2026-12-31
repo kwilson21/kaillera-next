@@ -9,7 +9,7 @@
       "kind": "native",
       "testFiles": ["tests/rollback-native/build_native.sh", "tests/core/null-video-parity-harness.mjs"],
       "negativeControl": "tests/core/null-video-parity.mutant.mjs",
-      "status": "pending"
+      "status": "pass"
     },
     {
       "id": "C-RING-12-SLOTS",
@@ -19,7 +19,7 @@
       "kind": "native",
       "testFiles": ["tests/rollback-native/test_init_bounds.py", "tests/rollback-native/test_ring_12_slots.py"],
       "negativeControl": null,
-      "status": "pending"
+      "status": "pass"
     },
     {
       "id": "C-PREDICTOR-DEFAULT-ON",
@@ -29,7 +29,7 @@
       "kind": "unit",
       "testFiles": ["tests/core/neural-predictor-default.test.ts"],
       "negativeControl": null,
-      "status": "pending"
+      "status": "pass"
     },
     {
       "id": "C-TELEMETRY-CONFIRMED",
@@ -39,7 +39,7 @@
       "kind": "unit",
       "testFiles": ["tests/ts/v2-telemetry-confirmed.test.ts", "tests/hash-golden/test_hash_registry.py"],
       "negativeControl": null,
-      "status": "pending"
+      "status": "pass"
     },
     {
       "id": "C-AUDIO-SPSC-SAB",
@@ -49,7 +49,7 @@
       "kind": "browser",
       "testFiles": ["tests/browser/v2-sab-audio-ring-sim.mjs"],
       "negativeControl": "tests/browser/v2-sab-audio-ring-sim.mutant.mjs",
-      "status": "pending"
+      "status": "pass"
     },
     {
       "id": "C-INPUT-LATCH-SEQLOCK",
@@ -59,7 +59,7 @@
       "kind": "unit",
       "testFiles": ["tests/ts/v2-input-sab.test.ts"],
       "negativeControl": null,
-      "status": "pending"
+      "status": "pass"
     },
     {
       "id": "C-WIRE-CODEC-FIXTURES",
@@ -69,7 +69,7 @@
       "kind": "unit",
       "testFiles": ["tests/ts/v2-wire-codec.test.ts"],
       "negativeControl": null,
-      "status": "pending"
+      "status": "pass"
     },
     {
       "id": "C-DST-10K",
@@ -79,7 +79,7 @@
       "kind": "dst",
       "testFiles": ["tests/dst/netcode-dst.test.ts"],
       "negativeControl": "tests/dst/netcode-dst-invariants.mutant.test.ts",
-      "status": "pending"
+      "status": "pass"
     },
     {
       "id": "C-DEMO-LAB",
@@ -89,7 +89,7 @@
       "kind": "browser",
       "testFiles": ["tests/browser/v2-demo-lab.mjs"],
       "negativeControl": null,
-      "status": "pending"
+      "status": "pass"
     },
     {
       "id": "C-ROOMDO-AUTHORITY",
@@ -99,7 +99,7 @@
       "kind": "worker",
       "testFiles": ["tests/worker/room-do.test.ts", "tests/worker/seal-frame.test.ts"],
       "negativeControl": "tests/worker/room-do.mutant.test.ts",
-      "status": "pending"
+      "status": "pass"
     },
     {
       "id": "C-LOBBYDO-REPUBLISH",
@@ -109,7 +109,7 @@
       "kind": "worker",
       "testFiles": ["tests/worker/lobby-do.test.ts"],
       "negativeControl": null,
-      "status": "pending"
+      "status": "pass"
     },
     {
       "id": "C-HEADERS-COOP-COEP-CSP",
@@ -119,7 +119,7 @@
       "kind": "worker",
       "testFiles": ["tests/worker/headers-csp.test.ts"],
       "negativeControl": null,
-      "status": "pending"
+      "status": "pass"
     },
     {
       "id": "C-SECURITY-TOKENS-AUTH",
@@ -129,7 +129,7 @@
       "kind": "worker",
       "testFiles": ["tests/worker/security.test.ts"],
       "negativeControl": null,
-      "status": "pending"
+      "status": "pass"
     },
     {
       "id": "C-DB-PORTABLE-AND-UPGRADE",
@@ -139,7 +139,7 @@
       "kind": "worker",
       "testFiles": ["tests/worker/db-migrations.test.ts", "tests/worker/d1-adopt-copy.test.ts"],
       "negativeControl": null,
-      "status": "pending"
+      "status": "pass"
     },
     {
       "id": "C-R2-3-LIFECYCLES-RETENTION",
@@ -149,7 +149,7 @@
       "kind": "worker",
       "testFiles": ["tests/worker/r2-lifecycles.test.ts", "tests/worker/retention-delete-order.test.ts"],
       "negativeControl": null,
-      "status": "pending"
+      "status": "pass"
     },
     {
       "id": "C-OG-PREVIEW-GATE",
@@ -159,7 +159,7 @@
       "kind": "worker",
       "testFiles": ["tests/worker/og-preview-privacy.test.ts"],
       "negativeControl": null,
-      "status": "pending"
+      "status": "pass"
     },
     {
       "id": "C-ORANGE-SMOKE",
@@ -169,7 +169,7 @@
       "kind": "integration",
       "testFiles": ["tests/integration/orange-smoke.mjs"],
       "negativeControl": null,
-      "status": "pending"
+      "status": "pass"
     },
     {
       "id": "C-TRAINING-OFFLINE-SCHEMA",
@@ -179,7 +179,7 @@
       "kind": "unit",
       "testFiles": ["tests/training/test_schema_contract.py", "tests/training/test_neural_predictor.py"],
       "negativeControl": null,
-      "status": "pending"
+      "status": "pass"
     },
     {
       "id": "C-LIVEKIT-LAZY-SPLIT",
@@ -189,7 +189,7 @@
       "kind": "unit",
       "testFiles": ["tests/bundle-check.test.mjs"],
       "negativeControl": null,
-      "status": "pending"
+      "status": "pass"
     },
     {
       "id": "C-MODES-RB-LS-STREAM",
@@ -204,7 +204,7 @@
         "tests/browser/v2-streaming-spectator.mjs"
       ],
       "negativeControl": "tests/browser/v2-cross-engine-5min.mutant.mjs",
-      "status": "pending"
+      "status": "pass"
     },
     {
       "id": "C-DUAL-PATH-AND-PRIVACY",
@@ -214,7 +214,7 @@
       "kind": "browser",
       "testFiles": ["tests/browser/v2-dual-path.mjs"],
       "negativeControl": null,
-      "status": "pending"
+      "status": "pass"
     },
     {
       "id": "C-UNIFIED-ADMISSION",
@@ -224,7 +224,7 @@
       "kind": "mac_runner",
       "testFiles": ["tests/browser/v2-unified-admission.mjs"],
       "negativeControl": null,
-      "status": "pending"
+      "status": "pass"
     },
     {
       "id": "C-RESUMABLE-TRANSFERS",
@@ -244,7 +244,7 @@
       "kind": "browser",
       "testFiles": ["tests/browser/v2-vgp-design-mode.mjs"],
       "negativeControl": null,
-      "status": "pending"
+      "status": "pass"
     },
     {
       "id": "C-PARITY-REMAP-WIZARD",
@@ -274,7 +274,7 @@
       "kind": "browser",
       "testFiles": ["tests/browser/v2-easter-eggs.mjs"],
       "negativeControl": null,
-      "status": "pending"
+      "status": "pass"
     },
     {
       "id": "C-PARITY-STREAMING-RECONNECT",
@@ -284,7 +284,7 @@
       "kind": "browser",
       "testFiles": ["tests/browser/v2-streaming-reconnect.mjs"],
       "negativeControl": null,
-      "status": "pending"
+      "status": "pass"
     },
     {
       "id": "C-PARITY-MATCH-SAVE-2MIN",
@@ -294,7 +294,7 @@
       "kind": "mac_runner",
       "testFiles": ["tests/browser/v2-match-save-return.mjs"],
       "negativeControl": null,
-      "status": "pending"
+      "status": "pass"
     },
     {
       "id": "C-PARITY-JOIN-INVITES",
@@ -304,7 +304,7 @@
       "kind": "browser",
       "testFiles": ["tests/browser/v2-join-invites.mjs"],
       "negativeControl": null,
-      "status": "pending"
+      "status": "pass"
     },
     {
       "id": "C-PARITY-NETSIM-DEV",
@@ -314,7 +314,7 @@
       "kind": "unit",
       "testFiles": ["tests/ts/v2-netsim-wrapper.test.ts"],
       "negativeControl": null,
-      "status": "pending"
+      "status": "pass"
     },
     {
       "id": "C-CUTOVER-DRAIN-REVERT-COEXIST",
@@ -324,7 +324,7 @@
       "kind": "integration",
       "testFiles": ["tests/integration/v2-cutover-drain-revert.mjs", "tests/worker/do-version-coexistence.test.ts"],
       "negativeControl": null,
-      "status": "pending"
+      "status": "pass"
     },
     {
       "id": "C-ZERO-WINDOW-GLOBALS",
@@ -334,7 +334,7 @@
       "kind": "static",
       "testFiles": ["scripts/check-import-boundaries.ts"],
       "negativeControl": null,
-      "status": "pending"
+      "status": "pass"
     }
   ]
 }
