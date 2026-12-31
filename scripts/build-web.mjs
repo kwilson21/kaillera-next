@@ -78,6 +78,19 @@ const buildResults = await Promise.all([
   }),
   build({
     absWorkingDir: root,
+    entryPoints: ['web/demo/bench-worker.ts'],
+    outfile: 'web/static/dist/v2-demo-bench-worker.js',
+    bundle: true,
+    format: 'esm',
+    platform: 'browser',
+    target: 'es2022',
+    minify: true,
+    legalComments: 'none',
+    logLevel: 'info',
+    metafile: emitV2Metafile,
+  }),
+  build({
+    absWorkingDir: root,
     entryPoints: ['web/audio/sab-worklet-processor.ts'],
     outfile: 'web/static/dist/sab-worklet-processor.js',
     bundle: true,
@@ -190,6 +203,10 @@ mkdirSync(resolve(workerAssetsDir, 'audio'), { recursive: true });
 cpSync(resolve(root, 'web/static/dist'), resolve(workerAssetsDir, 'static/dist'), { recursive: true });
 cpSync(resolve(root, 'web/static/dist/v2-core-worker.js'), resolve(workerAssetsDir, 'workers/v2-core-worker.js'));
 cpSync(
+  resolve(root, 'web/static/dist/v2-demo-bench-worker.js'),
+  resolve(workerAssetsDir, 'workers/v2-demo-bench-worker.js'),
+);
+cpSync(
   resolve(root, 'web/static/dist/sab-worklet-processor.js'),
   resolve(workerAssetsDir, 'audio/sab-worklet-processor.js'),
 );
@@ -230,6 +247,7 @@ for (const [srcRel, dstRel] of [
   ['web/lobby/lobby-v2.html', 'lobby/lobby-v2.html'],
   ['web/lobby/lobby-v2.css', 'lobby/lobby-v2.css'],
   ['web/demo/lab.html', 'demo/lab.html'],
+  ['web/demo/lab.css', 'demo/lab.css'],
   ['web/site/privacy-v2.html', 'privacy.html'],
   ['web/static/error-v2.html', 'static/error-v2.html'],
   ['web/join/join-v2.html', 'join.html'],

@@ -56,7 +56,7 @@ test('K4 OG/SEO privacy mutants fail RED: /list metadata, OG masking/fallback, a
     await ok(P[0]!, cL, 'Math.floor(entry.startedAtMs / 1000)', 'entry.startedAtMs');
     await ok(P[0]!, cL, 'frame_url: frameUrl,', 'frame_url: null,');
     await ok(P[1]!, cR, /this\.state = 'lobby';\s*this\.startedAtMs = null;/, "this.state = 'lobby';");
-    await ok(P[2]!, cO, 'view.hasPassword ? roomId :', '');
+    await ok(P[2]!, cO, /(\.listed) && !((?:fetched|view)\.hasPassword)/g, '$1 || $2');
     await ok(P[2]!, cO, '${origin}/static/og/home.png', '${origin}/bad.png');
     await ok(P[3]!, cS, "'Allow: /api/v2/rooms/*/og.jpg',", '');
     await ok(P[3]!, cS, /textOrHead\(c, body, 'application\/xml[^)]+\)/, "c.text('no', 404)");
