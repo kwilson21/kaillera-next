@@ -263,3 +263,30 @@ test('PR 5A-2b: ResyncCoordinator.getCompletedResyncCount & pushHostSnapshot', a
   h.setView(mkRoom(21, 2));
   assert.deepEqual([p0.coord.getCompletedResyncCount(), p1.coord.getCompletedResyncCount()], [0, 0]);
 });
+
+test('lobby return with same attemptId cancels preparing export and never emits resync-offer', async (t) => {
+  const h = mkHarness(11, mkRoom(30, 2));
+  t.after(h.disposeAll);
+  let resolveExport!: (v: { frame: number; bytes: Uint8Array<ArrayBuffer> } | null) => void;
+  const offers: string[] = [];
+  const pauseStates: boolean[] = [];
+  const [p0, p1] = [h.peer(0, { onPauseStateChange: (p) => void pauseStates.push(p) }), h.peer(1)];
+  p1.tp.onControl((_f, m) => m.type === 'resync-offer' && offers.push(m.resyncId));
+  p0.core.exportResyncSnapshot = () => new Promise((r) => (resolveExport = r));
+
+  const pending = p0.coord.requestManualResync();
+  assert.equal(pauseStates.at(-1), true);
+  h.setView({ ...mkRoom(30, 2), state: 'lobby' });
+  assert.equal(pauseStates.at(-1), false, 'lobby return must clear paused state immediately');
+
+  h.setView(mkRoom(30, 2));
+  resolveExport({ frame: 120, bytes: SNAP });
+  assert.equal(await pending, false);
+  await pump(h.net, 4);
+  assert.deepEqual([offers, p0.core.installs, p1.core.installs], [[], 0, 0]);
+
+  p0.core.exportResyncSnapshot = async () => ({ frame: 121, bytes: SNAP });
+  assert.equal(await p0.coord.requestManualResync(), true);
+  await pump(h.net);
+  assert.deepEqual([p0.core.installs, p1.core.installs], [1, 1]);
+});

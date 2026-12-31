@@ -54,6 +54,9 @@ function isRoomWebSocketPath(pathname: string): boolean {
   return pathname === '/ws' || /^\/api\/v2\/rooms\/[^/]+\/ws$/.test(pathname);
 }
 
+const MAX_WS_MESSAGE_BYTES = 16_384;
+const WS_TEXT_ENCODER = new TextEncoder();
+
 function extractWsRequestType(raw: string): string | null {
   try {
     const parsed: unknown = JSON.parse(raw);
@@ -197,6 +200,18 @@ export function createRoomDO(createController: RoomDOControllerFactory): RoomDOC
     }
 
     async webSocketMessage(ws: WorkerWebSocketLike, message: string | ArrayBuffer): Promise<void> {
+      const len = typeof message === 'string' ? message.length : message.byteLength;
+      if (
+        len > MAX_WS_MESSAGE_BYTES ||
+        (typeof message === 'string' && WS_TEXT_ENCODER.encode(message).byteLength > MAX_WS_MESSAGE_BYTES)
+      ) {
+        try {
+          ws.close(1009, 'Message too large');
+        } catch {
+          // Ignore already-closed hibernated socket
+        }
+        return;
+      }
       const raw = typeof message === 'string' ? message : new TextDecoder().decode(message);
       const existing = ws.deserializeAttachment ? ws.deserializeAttachment() : null;
       if (existing) {
@@ -263,6 +278,8 @@ export function createRoomDO(createController: RoomDOControllerFactory): RoomDOC
 
     private broadcastRaw(sockets: readonly WorkerWebSocketLike[], payload: string): void {
       for (const sock of sockets) {
+        const att = sock.deserializeAttachment?.();
+        if (!att || att.joined !== true || !att.pid) continue;
         try {
           sock.send(payload);
         } catch {

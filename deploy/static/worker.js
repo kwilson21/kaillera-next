@@ -226,7 +226,14 @@ async function rewriteOriginHost(res, env, url, method) {
 }
 
 async function proxy(request, env, url) {
+  if (url.pathname.startsWith('//') || url.pathname.startsWith('/\\') || url.pathname.startsWith('\\')) {
+    return new Response('Bad Request', { status: 400 });
+  }
   const target = new URL(url.pathname + url.search, env.ORIGIN);
+  const expectedOrigin = new URL(env.ORIGIN).origin;
+  if (target.origin !== expectedOrigin) {
+    return new Response('Bad Request', { status: 400 });
+  }
   const req = new Request(target, request);
   forwardedHeaders(request, env, req.headers);
   const res = await fetch(req);
