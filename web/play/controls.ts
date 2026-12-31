@@ -153,6 +153,13 @@ export function bindLiveInputControls(
     const el = target.querySelector?.(DIALOG_OPEN_SELECTOR) ?? null;
     return el !== null && isDialogElementShown(el);
   };
+  const isContextualResetKey = (evTarget: EventTarget | null, ev: KeyboardEvent): boolean => {
+    if (!evTarget || typeof HTMLElement === 'undefined' || !(evTarget instanceof HTMLElement)) return false;
+    const isActivate =
+      ev.key === 'Enter' || ev.key === ' ' || ev.code === 'Enter' || ev.code === 'NumpadEnter' || ev.code === 'Space';
+    if (!isActivate) return false;
+    return typeof evTarget.closest === 'function' && evTarget.closest(`#${PLAY_IDS.contextualReset}`) !== null;
+  };
   const isSuppressed = (evTarget: EventTarget | null, dialogOpen?: boolean): boolean =>
     remapPaused || isTypingTarget(evTarget) || (dialogOpen ?? isDialogOpen());
 
@@ -224,7 +231,7 @@ export function bindLiveInputControls(
 
   const onKeyDown = (ev: KeyboardEvent): void => {
     const dialogOpen = isDialogOpen();
-    if (isSuppressed(ev.target, dialogOpen)) return;
+    if (isSuppressed(ev.target, dialogOpen) || isContextualResetKey(ev.target, ev)) return;
     const token = resolveToken(ev);
     if (!token) return;
     ev.preventDefault();

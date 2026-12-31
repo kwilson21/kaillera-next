@@ -600,4 +600,101 @@ describe('C-R2-3-LIFECYCLES-RETENTION: delete-R2-before-D1 ordering, retry queue
       db.close();
     }
   });
+
+  it('preserves active session archives and flagged 180d matches, deleting archives R2-before-D1 only after claim', async () => {
+    const db = openFullV1AndV2Db();
+    let clockMs = Date.UTC(2026, 11, 14, 12, 0, 0);
+    const krec = createInMemoryR2Bucket(() => clockMs);
+    const og = createInMemoryR2Bucket(() => clockMs);
+    try {
+      const ts = '2026-11-01 12:00:00';
+      const exp = new Date(clockMs - 60_000).toISOString();
+      const sKey = 'shared/m-f/1/r.gz';
+      const tKey = 'training/m-f/1/slot-0/s.gz';
+      const shot = 'diagnostics/m-f/shots/0-10.jpg';
+      const arch = 'matches/m-f/sessions/tok-f/0.entries.jsonl.gz';
+      const stale = 'matches/m-f/sessions/stale/0.gz';
+      const collide = 'matches/m-f/sessions/tok-f-old/0.gz';
+      seedArtifact(db, { id: 'f-s', matchId: 'm-f', lifecycle: 'shared', objectKey: sKey, expiresAt: exp });
+      seedArtifact(db, { id: 'f-t', matchId: 'm-f', lifecycle: 'training', objectKey: tKey, expiresAt: exp });
+      db.exec(`
+        INSERT INTO krec_artifact_subjects (artifact_id, contributor_id) VALUES ('f-s', 'c1');
+        INSERT INTO match_retention (match_id, room, created_at, tier, last_touched_at, archived_at, evicted_at, archive_token) VALUES ('m-f', 'RF', '${ts}', 'flagged', '${ts}', '${ts}', '${ts}', 'tok-f');
+        INSERT INTO screenshots (match_id, slot, frame, data, blob_key, size, created_at) VALUES ('m-f', 0, 10, NULL, '${shot}', 3, '${ts}');
+        INSERT INTO desync_events (match_id, frame, field, slot, "trigger", created_at) VALUES ('m-f', 10, 'r', 0, 'a', '${ts}');
+        INSERT INTO session_logs (match_id, room, slot, player_name, mode, summary, log_data, ended_by, ip_hash, created_at, updated_at) VALUES ('m-f', 'RF', 0, 'A', 'rollback', '{}', '[]', 'n', 'h', '${ts}', '${ts}');
+        INSERT INTO match_metrics (match_id, mode, peer_count, frames, duration_sec, created_at) VALUES ('m-f', 'rollback', 2, 600, 10, '${ts}');
+        INSERT INTO client_events (type, message, meta, room, slot, created_at) VALUES ('s', 's', '{"match_id":"m-f"}', 'RF', 0, '${ts}');
+      `);
+      for (const k of [sKey, tKey, shot, arch, stale, collide]) await krec.put(k, new Uint8Array([1]));
+
+      const opLog: string[] = [];
+      const listed: string[] = [];
+      let failArch = true;
+      const baseD1 = wrapSqliteAsD1(db);
+      const d1: D1DatabaseLike = {
+        prepare: (sql) => {
+          const st = baseD1.prepare(sql);
+          return {
+            bind: (...v) => (
+              st.bind(...v),
+              sql.startsWith('DELETE FROM match_retention WHERE match_id') && opLog.push(`d1:${String(v[0])}`),
+              st
+            ),
+            all: () => st.all(),
+            run: () => st.run(),
+          };
+        },
+      };
+      const bucket: R2BucketLike = {
+        ...krec,
+        list: async (o) => (o?.prefix && listed.push(o.prefix), krec.list(o)),
+        delete: async (keys) => {
+          for (const k of Array.isArray(keys) ? keys : [keys]) {
+            opLog.push(`r2:${k}`);
+            if (failArch && k === arch) throw new Error('R2 503');
+            await krec.delete(k);
+          }
+        },
+      };
+      const sweep = () =>
+        createCloudflareCronDeps({ DB: d1, KREC_BUCKET: bucket, OG_PREVIEWS_BUCKET: og }, clockMs).r2OrphanSweep?.();
+      const cnt = (sql: string) => db.prepare(sql).get()?.c;
+
+      // Sweep 1 (within 180d, aged >1h): stale/prefix-collision swept; live archive + flagged match preserved.
+      clockMs += 2 * 3_600_000;
+      const res1 = await sweep();
+      assert.equal(res1?.ok && res1.orphansDeleted, 2);
+      assert.deepEqual(
+        [sKey, tKey, shot, arch, stale, collide].map((k) => krec.objects.has(k)),
+        [false, false, true, true, false, false],
+      );
+      assert.equal(listed.includes('matches/m-f/sessions/tok-f/'), false);
+      assert.equal(cnt("SELECT COUNT(*) AS c FROM krec_artifacts WHERE match_id = 'm-f'"), 0);
+      assert.equal(cnt("SELECT COUNT(*) AS c FROM krec_artifact_subjects WHERE artifact_id = 'f-s'"), 0);
+      for (const t of ['screenshots', 'desync_events', 'session_logs', 'match_metrics', 'match_retention']) {
+        assert.equal(cnt(`SELECT COUNT(*) AS c FROM ${t} WHERE match_id = 'm-f'`), 1, t);
+      }
+      assert.equal(cnt('SELECT COUNT(*) AS c FROM client_events'), 1);
+
+      // Sweep 2 (past 180d, archive delete fails): deleting_at stamped, D1 rows intact.
+      clockMs += 150 * 86_400_000;
+      await sweep();
+      assert.equal(listed.includes('matches/m-f/sessions/tok-f/'), true);
+      assert.ok(db.prepare("SELECT deleting_at FROM match_retention WHERE match_id = 'm-f'").get()?.deleting_at);
+      assert.equal(krec.objects.has(arch) && !opLog.includes('d1:m-f'), true);
+
+      // Sweep 3 (R2 heals): archive deleted strictly BEFORE D1 match_retention row.
+      failArch = false;
+      clockMs += 2 * 3_600_000;
+      opLog.length = 0;
+      assert.equal((await sweep())?.ok, true);
+      assert.ok(opLog.indexOf(`r2:${arch}`) >= 0 && opLog.indexOf(`r2:${arch}`) < opLog.indexOf('d1:m-f'));
+      assert.equal(krec.objects.has(arch) || krec.objects.has(shot), false);
+      assert.equal(cnt("SELECT COUNT(*) AS c FROM match_retention WHERE match_id = 'm-f'"), 0);
+      assert.equal(cnt('SELECT COUNT(*) AS c FROM client_events'), 0);
+    } finally {
+      db.close();
+    }
+  });
 });

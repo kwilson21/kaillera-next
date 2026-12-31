@@ -473,6 +473,7 @@ export function decodeInputPacket(
       for (let i = 0; i < runLen; i += 1) frames.push(curFrame);
       continue;
     }
+    if ((tag & 0x40) !== 0) return { ok: false, code: 'bad_magic' };
     if (off + POPCOUNT6[tag]! > len) return { ok: false, code: 'truncated_body' };
     readMaskedFields(bytes, off, tag, curFrame);
     off = READ_STATE[0]!;
@@ -480,7 +481,7 @@ export function decodeInputPacket(
     frames.push(curFrame);
   }
 
-  if (off < len) return { ok: false, code: 'trailing_bytes' };
+  if (off !== len) return { ok: false, code: off < len ? 'trailing_bytes' : 'truncated_body' };
   return finalizePacket(
     ctx,
     filter,

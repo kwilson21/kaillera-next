@@ -1,8 +1,11 @@
 import { z } from '../../../shared/zod-jitless.ts';
 import type { SqlRow, SqlValue } from '../do/do-schema.ts';
 import {
+  isRetentionHeldOnKrecDelete,
   NeuralPredictorWeightsSchema,
   OG_PREVIEW_PREFIX,
+  queryActiveArchivePrefixes,
+  queryClaimedMatchObjects,
   runR2OrphanSweep,
   runRefreshNeuralPredictor,
   type CronDispatchDeps,
@@ -184,6 +187,11 @@ export function createCloudflareCronDeps(env: CloudflareCronEnvLike, scheduledTi
           }
         : undefined;
 
+      const queryRows = async (sql: string, binds: readonly SqlValue[] = []): Promise<readonly SqlRow[]> => {
+        if (!db) return [];
+        const stmt = db.prepare(sql);
+        return (binds.length > 0 ? await stmt.bind(...binds).all() : await stmt.all()).results;
+      };
       const baseDeps: R2OrphanSweepDeps = {
         runId: `cf-r2-orphan-sweep-${nowMs}`,
         nowMs: () => nowMs,
@@ -203,29 +211,8 @@ export function createCloudflareCronDeps(env: CloudflareCronEnvLike, scheduledTi
             if (list) list.push(objectKey);
             else grouped.set(matchId, [objectKey]);
           }
-          const appendMatchShots = async (matchId: string, objectKeys: string[]): Promise<void> => {
-            try {
-              const shots = await db
-                .prepare('SELECT blob_key FROM screenshots WHERE match_id = ? AND blob_key IS NOT NULL')
-                .bind(matchId)
-                .all();
-              for (const shot of shots.results) {
-                const blobKey = asNonEmptyString(shot['blob_key']);
-                if (blobKey) objectKeys.push(blobKey);
-              }
-            } catch {
-              // Legacy screenshots table may be absent on v2-only unadopted DBs.
-            }
-          };
           const batches: ExpiredMatchBatch[] = [];
-          for (const [matchId, objectKeys] of grouped.entries()) {
-            const remRes = await db
-              .prepare('SELECT COUNT(*) AS cnt FROM krec_artifacts WHERE match_id = ? AND expires_at > ?')
-              .bind(matchId, nowIso)
-              .all();
-            if (Number(remRes.results[0]?.['cnt'] ?? 0) === 0) await appendMatchShots(matchId, objectKeys);
-            batches.push({ matchId, objectKeys });
-          }
+          for (const [matchId, objectKeys] of grouped.entries()) batches.push({ matchId, objectKeys });
           const nowSql = nowIso.replace('T', ' ').slice(0, 19);
           try {
             const retRes = await db
@@ -248,9 +235,7 @@ export function createCloudflareCronDeps(env: CloudflareCronEnvLike, scheduledTi
                 .bind(matchId)
                 .all();
               if (Number(remKrec.results[0]?.['cnt'] ?? 0) > 0) continue;
-              const shotKeys: string[] = [];
-              await appendMatchShots(matchId, shotKeys);
-              batches.push({ matchId, objectKeys: shotKeys });
+              batches.push({ matchId, objectKeys: [] });
             }
           } catch (err) {
             if (!(err instanceof Error && /no such table/i.test(err.message))) throw err;
@@ -313,6 +298,19 @@ export function createCloudflareCronDeps(env: CloudflareCronEnvLike, scheduledTi
           }
           return keys;
         },
+        listKnownD1Prefixes: (prefix) =>
+          prefix === 'matches/' && db && (bucket || !ogBucket)
+            ? queryActiveArchivePrefixes(queryRows)
+            : Promise.resolve([]),
+        listClaimedMatchObjects: (matchId) =>
+          db && (bucket || !ogBucket)
+            ? queryClaimedMatchObjects(
+                matchId,
+                new Date(nowMs).toISOString(),
+                queryRows,
+                bucket ? (p) => listAllPrefixObjects(bucket, p) : undefined,
+              )
+            : Promise.resolve([]),
         pruneExpiredFeedback: async (cutoffSql: string): Promise<number> => {
           if (!db) return 0;
           try {
@@ -384,11 +382,7 @@ export function createCloudflareCronDeps(env: CloudflareCronEnvLike, scheduledTi
           async deleteD1MatchRows(matchId: string): Promise<void> {
             if (!db) throw new Error('D1 binding DB is not configured');
             const nowIso = new Date(nowMs).toISOString();
-            const expRes = await db
-              .prepare('SELECT COUNT(*) AS cnt FROM krec_artifacts WHERE match_id = ? AND expires_at <= ?')
-              .bind(matchId, nowIso)
-              .all();
-            const hadExpiredKrec = Number(expRes.results[0]?.['cnt'] ?? 0) > 0;
+            const holdRetention = await isRetentionHeldOnKrecDelete(matchId, nowIso, queryRows);
             try {
               await db
                 .prepare(
@@ -410,7 +404,7 @@ export function createCloudflareCronDeps(env: CloudflareCronEnvLike, scheduledTi
               .bind(matchId)
               .all();
             if (Number(remRes.results[0]?.['cnt'] ?? 0) > 0) return;
-            if (!hadExpiredKrec) {
+            if (holdRetention) {
               try {
                 const retCheck = await db
                   .prepare('SELECT deleting_at FROM match_retention WHERE match_id = ?')

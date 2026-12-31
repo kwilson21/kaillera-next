@@ -63,6 +63,7 @@ export class ResyncCoordinator {
   private host: Session | null = null;
   private guest: Session | null = null;
   private preparing = false;
+  private prepSeq = 0;
   private committing = false;
   private seq = 0;
   private resyncGen = 0;
@@ -95,6 +96,8 @@ export class ResyncCoordinator {
   getCompletedResyncCount = (): number => this.completedResyncCount;
   hasActiveTransfers = (): boolean => this.xfer.hasActiveTransfers();
   private aid = (): number | null => this.o.getAttemptId?.() ?? this.o.getView()?.attemptId ?? null;
+  private live = (aid: number): boolean =>
+    !this.disposed && this.aid() === aid && this.o.getView()?.state === 'playing';
   private mkWait(cb: () => void): FrontierWaitHandle {
     if (this.o.startWait) return this.o.startWait(cb, 10_000);
     const sig = AbortSignal.timeout(10_000);
@@ -143,6 +146,11 @@ export class ResyncCoordinator {
           null,
           0,
         ];
+      }
+      if (this.preparing) {
+        this.prepSeq += 1;
+        this.preparing = false;
+        this.unpause();
       }
       this.endSession('host', 'attempt changed');
       this.endSession('guest', 'attempt changed');
@@ -194,7 +202,8 @@ export class ResyncCoordinator {
     const initTargets = readyTargets(view, slot);
     this.lastDesyncFrame = null;
     const [resyncId, pf] = [`resync-${aid}-${(this.seq += 1)}`, Number.isInteger(hint) && hint >= 0 ? hint : 0];
-    const live = (): boolean => !this.disposed && this.aid() === aid;
+    const prepId = (this.prepSeq += 1);
+    const live = (): boolean => this.prepSeq === prepId && this.live(aid);
     try {
       this.preparing = true;
       this.setPaused(true);
@@ -205,7 +214,7 @@ export class ResyncCoordinator {
       let exp = provided ?? (await this.o.core.exportResyncSnapshot(hint));
       if (!provided && !exp && hint >= 0 && live()) exp = await this.o.core.exportResyncSnapshot(-1);
       const sha256 = exp && live() ? await computeSha256Hex(exp.bytes) : null;
-      if (!live()) return this.unpause();
+      if (!live()) return this.prepSeq === prepId ? this.unpause() : false;
       const [cur, frame] = [this.o.getView(), exp?.frame ?? Math.max(0, hint)];
       const targets = readyTargets(cur, slot);
       if (!exp || !sha256 || hasPeerReconnecting(cur, slot)) {
@@ -235,12 +244,12 @@ export class ResyncCoordinator {
       }
       return true;
     } catch (err) {
-      if (!live()) return this.unpause();
+      if (!live()) return this.prepSeq === prepId ? this.unpause() : false;
       if (initTargets.length > 0) this.txResume(aid, resyncId, pf, false);
       this.finish(false, pf, err instanceof Error ? err.message : 'resync error');
       return false;
     } finally {
-      this.preparing = false;
+      if (this.prepSeq === prepId) this.preparing = false;
     }
   }
 
@@ -266,13 +275,13 @@ export class ResyncCoordinator {
   }
 
   private async commit(aid: number, frame: number, payload: Uint8Array, rid?: string, gen?: number): Promise<boolean> {
-    if (this.committing || this.disposed || this.aid() !== aid) return false;
+    if (this.committing || !this.live(aid)) return false;
     this.committing = true;
     let w: FrontierWaitHandle | undefined;
     try {
       const deadline = new Promise<boolean>((r) => (w = this.mkWait(() => r(false))));
       const ok = await Promise.race([this.o.core.installResyncSnapshot(frame, payload).catch(() => false), deadline]);
-      if (this.disposed || this.aid() !== aid) return this.unpause();
+      if (!this.live(aid)) return this.unpause();
       if (ok) this.resyncGen = gen ?? (this.resyncGen + 1) & 3;
       if (rid === undefined && !ok) return this.failClosed('Snapshot install failed during resync.');
       if (rid !== undefined) this.txResume(aid, rid, frame, ok, ok ? this.resyncGen : undefined);
