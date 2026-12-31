@@ -22,6 +22,9 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          # Setting REFRESH_PR_TOKEN (fine-grained PAT or GitHub App token) lets automated PRs open and trigger required checks.
+          token: ${{ secrets.REFRESH_PR_TOKEN || github.token }}
 
       - name: Set up Node.js
         uses: actions/setup-node@v7
@@ -136,8 +139,9 @@ jobs:
       - name: Open or update K6 health PR
         if: always() && steps.record_health.outcome == 'success' && (steps.sweep.outputs.live_sweep == 'true' || job.status != 'success')
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.REFRESH_PR_TOKEN || github.token }}
           JOB_STATUS: ${{ job.status }}
+          HAS_REFRESH_TOKEN: ${{ secrets.REFRESH_PR_TOKEN != '' }}
         run: |
           if [ -z "$(git status --porcelain -- governance/job-health/r2-orphan-sweep.json)" ]; then
             echo "No R2 orphan sweep health-stamp changes to commit."
@@ -167,4 +171,10 @@ jobs:
             gh pr create --base main --head "$BRANCH" \
               --title "$PR_TITLE" \
               --body "$BODY"
+          fi
+          if [ "${JOB_STATUS}" = "success" ]; then
+            if [ "${HAS_REFRESH_TOKEN}" != "true" ]; then
+              echo "::notice::REFRESH_PR_TOKEN is not configured; GitHub suppresses required checks on GITHUB_TOKEN PRs until configured."
+            fi
+            gh pr merge "$BRANCH" --auto --squash || echo "::warning::Could not enable auto-merge on $BRANCH"
           fi
