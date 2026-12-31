@@ -149,25 +149,38 @@ export async function launchGateChromium(extraArgs = []) {
 /**
  * Same-origin gate server, with COOP/COEP by default (SharedArrayBuffer + crossOriginIsolated); pass
  * `{ isolation: false }` when the page must talk to a cross-origin server (e.g. LiveKit).
- * `routes` maps a path to `{ type, body }`; anything else is a 404.
+ * `routes` maps a path to `{ type, body }`; anything else invokes `onUnhandled(req, res, url)` if provided or 404s.
  * `server` is the underlying http.Server, for callers that also handle `upgrade` (WebSocket) requests.
  */
-export async function startGateServer(routes, { isolation = true } = {}) {
-  const server = createServer((req, res) => {
-    const url = (req.url ?? '/').split('?')[0];
-    if (isolation) {
-      res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
-      res.setHeader('Cross-Origin-Embedder-Policy', 'require-corp');
-      res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+export async function startGateServer(routes, { isolation = true, onUnhandled } = {}) {
+  const server = createServer(async (req, res) => {
+    try {
+      const url = (req.url ?? '/').split('?')[0];
+      if (isolation) {
+        res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
+        res.setHeader('Cross-Origin-Embedder-Policy', 'require-corp');
+        res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+      }
+      const route = routes[url];
+      if (!route) {
+        if (onUnhandled) {
+          await onUnhandled(req, res, url);
+          return;
+        }
+        res.writeHead(404);
+        res.end('Not found');
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': route.type });
+      res.end(route.body);
+    } catch (err) {
+      if (!res.headersSent) {
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: err instanceof Error ? err.message : String(err) }));
+      } else {
+        res.destroy();
+      }
     }
-    const route = routes[url];
-    if (!route) {
-      res.writeHead(404);
-      res.end('Not found');
-      return;
-    }
-    res.writeHead(200, { 'Content-Type': route.type });
-    res.end(route.body);
   });
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   const { port } = server.address();

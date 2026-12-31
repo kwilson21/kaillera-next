@@ -7,7 +7,6 @@ import {
   REMOTE_SYNC_BACKOFF_MS,
   closeRemotePeerChannels,
   createDefaultPeerConnection,
-  parseControlPayload,
   parseInputsPayload,
   renegotiateIceRestart,
   scheduleRemoteRetry,
@@ -19,7 +18,12 @@ import {
   type PartialRemoteAllocation,
   type RemotePeerChannels,
 } from './cf-realtime-channels.ts';
-import { encodeControlBytes, isValidInputOrigin } from './cf-realtime-codec.ts';
+import {
+  decodeChunkedControlPayload,
+  isValidInputOrigin,
+  sendChunkedControl,
+  type PendingControlChunkEntry,
+} from './cf-realtime-codec.ts';
 import { establishCfRealtimeSession } from './cf-realtime-handshake.ts';
 import {
   applyLowLatencyReceiver,
@@ -75,6 +79,8 @@ export class CfRealtimeAdapter implements SfuTransportAdapter {
   private readonly remoteChannels = new Map<number, RemotePeerChannels>();
   private readonly partialRemote = new Map<string, PartialRemoteAllocation>();
   private readonly inFlightRemote = new Set<string>();
+  private readonly pendingControlChunks = new Map<string, PendingControlChunkEntry>();
+  private nextChunkMsgId = 0;
   private readonly media = createCfMediaState();
 
   private state: SfuConnectionState = 'disconnected';
@@ -135,7 +141,7 @@ export class CfRealtimeAdapter implements SfuTransportAdapter {
     if (this.controlDc) [this.controlDc.onbufferedamountlow, this.controlDc.onmessage] = [null, null];
     [this.bootstrapDc, this.inputsDc, this.controlDc].forEach((dc) => dc?.close());
     for (const entry of this.remoteChannels.values()) closeRemotePeerChannels(entry);
-    [this.remoteChannels, this.partialRemote, this.inFlightRemote].forEach((m) => m.clear());
+    [this.remoteChannels, this.partialRemote, this.inFlightRemote, this.pendingControlChunks].forEach((m) => m.clear());
     this.media.reset(this.pc);
     this.pc?.close();
     [this.bootstrapDc, this.inputsDc, this.controlDc, this.pc, this.prevStreamSample] = [null, null, null, null, null];
@@ -361,9 +367,9 @@ export class CfRealtimeAdapter implements SfuTransportAdapter {
     const validated = ControlMessageSchema.parse(message);
     if (validated.type === 'rtc-signal') return;
     if (!this.controlDc || this.controlDc.readyState !== 'open') return;
-    const raw = encodeControlBytes(this.localSlot, validated);
-    this.controlDc.send(raw);
-    this.bytesSent += raw.byteLength;
+    const sent = sendChunkedControl((f) => this.controlDc?.send(f), this.localSlot, validated, this.nextChunkMsgId);
+    this.nextChunkMsgId = sent.nextMsgId;
+    this.bytesSent += sent.bytesSent;
   }
 
   onInputs(handler: (fromSlot: number, payload: Uint8Array) => void): () => void {
@@ -479,7 +485,7 @@ export class CfRealtimeAdapter implements SfuTransportAdapter {
   }
 
   private handleControlMessage(data: DataChannelPayload, fallbackSlot?: number): void {
-    const parsed = parseControlPayload(data);
+    const parsed = decodeChunkedControlPayload(this.pendingControlChunks, data, fallbackSlot);
     if (!parsed) return;
     if (fallbackSlot !== undefined && parsed.fromSlot !== fallbackSlot) return;
     if (parsed.message.type === 'rtc-signal') return;
