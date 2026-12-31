@@ -1,27 +1,10 @@
 import { MAX_DELAY, MAX_PLAYERS, MIN_DELAY } from '../../shared/constants.ts';
 import type { GameMode, RoomView } from '../../shared/protocol/room-schemas.ts';
+import { seatMaskOf } from '../../shared/protocol/seat-mask.ts';
 import type { AttemptMode } from '../workers/worker-protocol.ts';
 import { DEFAULT_AUTO_DELAY_FRAMES } from './auto-delay.ts';
 
-/** Bit `slot` set for every seat that participates in the attempt: occupied and not sealed. */
-export function seatMaskOf(view: RoomView): number {
-  let mask = 0;
-  if (view.state === 'playing' && view.attemptSlots !== undefined) {
-    for (const slot of view.attemptSlots) {
-      const seat = view.seats[slot];
-      if (seat && seat.pid !== null && seat.sealedAtFrame === null && slot >= 0 && slot < MAX_PLAYERS) {
-        mask |= 1 << slot;
-      }
-    }
-    return mask;
-  }
-  for (const seat of view.seats) {
-    if (seat.pid !== null && seat.sealedAtFrame === null && seat.slot >= 0 && seat.slot < MAX_PLAYERS) {
-      mask |= 1 << seat.slot;
-    }
-  }
-  return mask;
-}
+export { seatMaskOf };
 
 export function popcount(mask: number): number {
   let n = 0;

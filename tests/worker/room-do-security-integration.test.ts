@@ -1503,4 +1503,71 @@ describe('PR #544 Codex Review Fixes (All 19 Findings)', () => {
       crypto.subtle.deriveBits = origDerive;
     }
   });
+
+  it('SEC-003b: preserves an active locked-out IP when 256 unlocked distinct IPs fail once', async () => {
+    const digest = await hashRoomPassword('correct-horse');
+    const ctrl = new RoomDOController({ tokenSigningSecret: SIGN_SECRET });
+    const clockMs = 10_000;
+    await ctrl.allocateRoom({
+      roomId: 'THROT3',
+      roomName: 'Throttle LRU',
+      mode: 'rollback',
+      listed: false,
+      hasPassword: true,
+      captureAllowed: false,
+      passwordHash: digest.hashHex,
+      passwordSalt: digest.saltHex,
+      nowMs: clockMs,
+    });
+    const join = (pid: string, password: string) => ({
+      type: 'join' as const,
+      wireVersion: 2 as const,
+      pid,
+      name: pid,
+      role: 'player' as const,
+      sfuOnlyPreferred: false,
+      capabilities: [],
+      password,
+    });
+    const origDerive = crypto.subtle.deriveBits.bind(crypto.subtle);
+    let deriveCalls = 0;
+    let fakeMismatch = true;
+    crypto.subtle.deriveBits = (...args: Parameters<typeof crypto.subtle.deriveBits>) => {
+      deriveCalls += 1;
+      return fakeMismatch ? Promise.resolve(new ArrayBuffer(32)) : origDerive(...args);
+    };
+    try {
+      for (let i = 1; i <= 5; i += 1) {
+        const res = await ctrl.handleWsMessage(`c-lock-${i}`, join(`pl${i}`, 'wrong'), clockMs + i, '203.0.113.10');
+        assert.equal(res.ok, false);
+        assert.equal(res.reply.code, 'INVALID_PASSWORD');
+      }
+      for (let i = 0; i < 256; i += 1) {
+        const res = await ctrl.handleWsMessage(
+          `c-flood-${i}`,
+          join(`pf${i}`, 'wrong'),
+          clockMs + 10 + i,
+          `198.51.100.${i}`,
+        );
+        assert.equal(res.ok, false);
+        assert.equal(res.reply.code, 'INVALID_PASSWORD');
+      }
+      deriveCalls = 0;
+      fakeMismatch = false;
+      const locked = await ctrl.handleWsMessage(
+        'c-retry',
+        join('pl-ok', 'correct-horse'),
+        clockMs + 300,
+        '203.0.113.10',
+      );
+      assert.equal(locked.ok, false);
+      assert.equal(locked.reply.code, 'RATE_LIMITED');
+      assert.equal(deriveCalls, 0);
+      const other = await ctrl.handleWsMessage('c-other', join('po', 'correct-horse'), clockMs + 301, '203.0.113.20');
+      assert.equal(other.ok, true);
+      assert.equal(deriveCalls, 1);
+    } finally {
+      crypto.subtle.deriveBits = origDerive;
+    }
+  });
 });
