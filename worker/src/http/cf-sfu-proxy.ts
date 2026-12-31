@@ -107,6 +107,12 @@ export function registerCfSfuProxyRoutes(app: Hono, ctx: CfSfuProxyContext): voi
     if (isSpectator && isNewSession && trimmedBody.length > 0 && trimmedBody !== '{}') {
       return Response.json({ error: 'Spectators cannot submit an SDP offer on session creation' }, { status: 403 });
     }
+    if (!isHost && !isSpectator && isNewSession && trimmedBody.length > 0 && trimmedBody !== '{}') {
+      const sdpCheck = validatePlayerRenegotiateSdp(bodyText);
+      if (!sdpCheck.ok) {
+        return Response.json({ error: sdpCheck.reason ?? 'Forbidden player session SDP' }, { status: 403 });
+      }
+    }
     let remoteSessionIds: readonly string[] | undefined;
     if (cleanSubpath.endsWith('/datachannels/new')) {
       const remoteCheck = extractRemoteCfSessionIds(bodyText);

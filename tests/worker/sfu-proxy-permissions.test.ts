@@ -117,6 +117,7 @@ describe('CF SFU proxy ADR D8 publish block & bounded body reads', () => {
       SDP_V_SEND,
       'v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\n',
       `${SDP_APP}m=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=sendonly\r\n`,
+      'a=sendonly\r\na=recvonly\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n',
     ]) {
       for (const m of ['PUT', 'POST'] as const)
         assert.equal(await e.status(m, `sessions/${gSid}/renegotiate`, gTok, sdpJson(sdp)), 403);
@@ -156,5 +157,28 @@ describe('CF SFU proxy ADR D8 publish block & bounded body reads', () => {
     slow.calls.length = 0;
     assert.equal(await slow.status('PUT', `sessions/${slowSid}/renegotiate`, slowTok, stalled), 408);
     assert.equal(slow.calls.length, 0);
+  });
+
+  it('blocks non-host player send-capable SDP or tracks on sessions/new while allowing m=application SDP', async () => {
+    const e = makeEnv();
+    const [, gTok] = [await e.join('PERMS5', 'host'), await e.join('PERMS5', 'guest')];
+    e.calls.length = 0;
+
+    assert.equal(await e.status('POST', 'sessions/new', gTok, sdpJson(SDP_A_SEND)), 403);
+    assert.equal(
+      await e.status(
+        'POST',
+        'sessions/new',
+        gTok,
+        JSON.stringify({
+          sessionDescription: { type: 'offer', sdp: 'v=0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n' },
+          tracks: [{ location: 'local', trackName: 'mic' }],
+        }),
+      ),
+      403,
+    );
+    assert.equal(e.calls.length, 0);
+    assert.equal(await e.status('POST', 'sessions/new', gTok, sdpJson(SDP_APP)), 200);
+    assert.equal(e.calls.length, 1);
   });
 });

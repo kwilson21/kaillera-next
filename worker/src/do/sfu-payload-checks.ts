@@ -157,6 +157,7 @@ type SdpDirection = 'sendrecv' | 'sendonly' | 'recvonly' | 'inactive';
 
 function hasAllowedMediaSections(sdp: string, allowApplication: boolean): boolean {
   let sessionDir: SdpDirection = 'sendrecv';
+  let hasSessionDir = false;
   let inMedia = false;
   let mediaCount = 0;
   let isApplication = false;
@@ -183,6 +184,8 @@ function hasAllowedMediaSections(sdp: string, allowApplication: boolean): boolea
     const dir: SdpDirection =
       rawDir === 'recvonly' || rawDir === 'inactive' || rawDir === 'sendonly' ? rawDir : 'sendrecv';
     if (!inMedia) {
+      if (hasSessionDir) return false;
+      hasSessionDir = true;
       if (!allowApplication && (dir === 'sendonly' || dir === 'sendrecv')) return false;
       sessionDir = dir;
     } else {
@@ -207,6 +210,9 @@ function validateRenegotiateSdp(
   }
   if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed) || !('sessionDescription' in parsed)) {
     return { ok: false, reason: `${roleLabel} renegotiate requires sessionDescription` };
+  }
+  if ('tracks' in parsed && parsed.tracks !== undefined) {
+    return { ok: false, reason: `${roleLabel}s cannot attach tracks in SDP negotiation` };
   }
   const sd = parsed.sessionDescription;
   if (typeof sd !== 'object' || sd === null || Array.isArray(sd)) {
