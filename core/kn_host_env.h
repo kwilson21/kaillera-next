@@ -120,7 +120,7 @@ static inline const char *kn_host_env_lookup_var(
   int clamped = kn_host_clamp_res_factor(res_factor);
   if (kn_host_env_match_key(key, "EnableCopyColorToRDRAM")) return fb_rdram_copy ? "Async" : "Off";
   if (kn_host_env_match_key(key, "EnableCopyDepthToRDRAM")) return fb_rdram_copy ? "FromMem" : "Off";
-  if (kn_host_env_match_key(key, "EnableCopyAuxiliaryToRDRAM")) return "False";
+  if (kn_host_env_match_key(key, "EnableCopyAuxToRDRAM")) return "False";
   if (kn_host_env_match_key(key, "EarlyVideoPresentation")) return early_video ? "True" : "False";
   if (kn_host_env_match_key(key, "EnableNativeResFactor") || kn_host_env_match_key(key, "NativeResFactor")) {
     static const char *const k_factors[] = {"1", "2", "3", "4"};
