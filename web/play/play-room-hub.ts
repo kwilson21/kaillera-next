@@ -101,6 +101,125 @@ export function syncStreamReady(
   if (shell.getState().screen !== 'playing') shell.dispatch({ type: 'CORE_READY' });
 }
 
+/** Builds a stable comparison key for room seats and active SFU peers. */
+export function buildRoomPeerKey(view: RoomView, excludeSlot: number | null = null): string {
+  const seats = view.seats
+    .map((s) => (s.slot === excludeSlot ? '' : `${s.slot}:${s.connected ? s.seatGeneration : -1}`))
+    .join(',');
+  return `${seats}|${(view.sfuPeers ?? []).map((p) => `${p.slot}:${p.sessionId}`).join(',')}`;
+}
+
+/** True when `slot` holds a seat in the active room attempt. */
+export function isSeatInAttempt(view: RoomView | null, slot: number | null): boolean {
+  return Boolean(view && slot !== null && (view.attemptSlots?.includes(slot) ?? view.seats[slot]?.pid != null));
+}
+
+export interface PlayRole {
+  readonly isHost: boolean;
+  readonly isSpectator: boolean;
+}
+
+/** Resolves host/spectator library role flags for the local player. */
+export function resolvePlayRole(
+  soloRequested: boolean,
+  view: RoomView | null,
+  slot: number | null,
+  isRoomHost: (v: RoomView, s: number | null) => boolean,
+): PlayRole {
+  if (soloRequested) return { isHost: true, isSpectator: false };
+  return view && slot === null
+    ? { isHost: false, isSpectator: true }
+    : { isHost: !view || (slot !== null && isRoomHost(view, slot)), isSpectator: false };
+}
+
+export interface ListenerBag {
+  listen(target: EventTarget, type: string, fn: (ev: Event) => void): void;
+  dispose(): void;
+}
+
+/** Tracks DOM event listeners for ordered teardown. */
+export function createListenerBag(): ListenerBag {
+  const detach: Array<() => void> = [];
+  return {
+    listen(target, type, fn) {
+      target.addEventListener(type, fn);
+      detach.push(() => target.removeEventListener(type, fn));
+    },
+    dispose() {
+      for (const off of detach.splice(0)) off();
+    },
+  };
+}
+
+/** Propagates a shell screen transition across notices, chrome, and gamepad UI in order. */
+export function syncShellScreen(
+  notices: { placeNotices(inLobby: boolean): void },
+  feedback: { syncVisibility(): void } | null | undefined,
+  chrome: { syncScreen(screen: PrimaryScreen): void } | null | undefined,
+  gamepad: { vgpRuntime: { syncScreen(playing: boolean, spectator: boolean): void }; sync(): void } | null | undefined,
+  screen: PrimaryScreen,
+  inLobby: boolean,
+  isSpectator: boolean,
+): void {
+  notices.placeNotices(inLobby);
+  feedback?.syncVisibility();
+  chrome?.syncScreen(screen);
+  gamepad?.vgpRuntime.syncScreen(screen === 'playing', isSpectator);
+  gamepad?.sync();
+}
+
+/** Handles ordered side effects when the active host canvas element is replaced. */
+export function applyHostCanvasReplaced(
+  canvas: HTMLCanvasElement,
+  viewport: { refresh(): void } | null,
+  streaming: { onHostCanvasReplaced(c: HTMLCanvasElement): void } | null,
+): void {
+  viewport?.refresh();
+  streaming?.onHostCanvasReplaced(canvas);
+}
+
+/** Syncs a live-emulator ROM load across host sharing, diagnostics, and match-save state. */
+export function applyHostRomLoaded<T>(
+  record: T,
+  hostRomSync: { noteLocalRom(r: T): void },
+  diagnostics: { setHostRom(r: T): void },
+  matchSave: { onRomLoaded(r: T): void },
+): void {
+  hostRomSync.noteLocalRom(record);
+  diagnostics.setHostRom(record);
+  matchSave.onRomLoaded(record);
+}
+
+/** Closes the active WebSocket and session controller after tearing down active runtimes. */
+export function cleanupPlayConnection(
+  disposeActive: () => void,
+  wsClient: { close(): void } | null,
+  controller: { close(): void } | null,
+): void {
+  disposeActive();
+  wsClient?.close();
+  controller?.close();
+}
+
+/** Runs `onTransportConnected` after updating streaming transport state. */
+export function handleSfuConnected(
+  streaming: { handleTransportState(state: 'connected' | 'disconnected'): void } | null,
+  diagnostics: { onTransportConnected(): void } | null,
+): void {
+  streaming?.handleTransportState('connected');
+  diagnostics?.onTransportConnected();
+}
+
+/** Runs SFU error recovery after updating streaming transport state. */
+export function handleSfuError(
+  streaming: { handleTransportState(state: 'connected' | 'disconnected'): void } | null,
+  onSfuError: (message: string) => void,
+  message: string,
+): void {
+  streaming?.handleTransportState('disconnected');
+  onSfuError(message);
+}
+
 /** Merges direct `ShellBinderOptions` callbacks with an optional `PlayRoomShellHub`, preserving `undefined`. */
 export const resolveShellHub = (
   opts: PlayRoomShellHub & { readonly hub?: PlayRoomShellHub | undefined },

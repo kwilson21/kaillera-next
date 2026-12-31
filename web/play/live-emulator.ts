@@ -13,7 +13,7 @@ import type { LiveEmulatorHandle, LiveEmulatorOptions } from './live-emulator-ty
 import { createLiveInputBridge, ExtAnchorBurst } from './live-input-bridge.ts';
 import { LiveNetplaySync } from './live-netplay-sync.ts';
 import * as neuralWeights from './neural-weights.ts';
-import { resolveEmulatorHub } from './play-room-hub.ts';
+import * as hubLib from './play-room-hub.ts';
 import { mountResyncCoordinator } from './resync-coordinator.ts';
 import type { LoadedRomRecord } from './rom-library.ts';
 import { bindRomLoader } from './rom-loader.ts';
@@ -25,12 +25,11 @@ export type { LiveEmulatorHandle, LiveEmulatorOptions, LiveEmulatorStats } from 
 
 const CORE_WORKER_URL = '/workers/v2-core-worker.js';
 const slotLabels = (slots: readonly number[]): string => slots.map((s) => `P${s + 1}`).join(', ');
-const isRoomHost = isRoomHostSlot;
 
 /** Connects stage `<canvas>`, ROM loader/library, controls, generation-tagged WebGL2 Worker, and SFU transport. */
 export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle {
   const { doc, stage, inputSab, audioSab, controller, transport, soloRequested, onStatus } = opts;
-  const emit = resolveEmulatorHub(opts);
+  const emit = hubLib.resolveEmulatorHub(opts);
   const dom = queryLiveEmulatorDom(doc);
   const { startMatchBtn, volSlider, delayAuto, optNeural, modeSelect, delaySelect, perfReadout } = dom;
   const { romOverlay, gameScreen, toolbar, hostControls, roomBtn, delayEffective, predictorSetting } = dom;
@@ -42,13 +41,20 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
     isPlayerActive: opts.isPlayerActive ?? (() => !resolveLibraryRole().isSpectator),
     onToast: opts.onToast ?? opts.hub?.toast,
   });
-  const setOverlay = (show: boolean, bar = !show): void =>
-    void [setShown(romOverlay, show), setShown(gameScreen, !show), setShown(toolbar, bar)];
+  const setOverlay = (show: boolean, bar = !show): void => {
+    setShown(romOverlay, show);
+    setShown(gameScreen, !show);
+    setShown(toolbar, bar);
+  };
   const showOverlay = (): void => void [emit.shellEvent({ type: 'RETURN_TO_LOBBY' }), setOverlay(true)];
   let retryInFlight = false;
   const aid = () => controller.getLatestView()?.attemptId ?? null;
-  const failBoot = (m: string): void =>
-    void [(retryInFlight = false), emit.bootRejected(aid()), showOverlay(), onStatus(m)];
+  const failBoot = (m: string): void => {
+    retryInFlight = false;
+    emit.bootRejected(aid());
+    showOverlay();
+    onStatus(m);
+  };
   const focusGame = (): void => {
     if (doc.activeElement instanceof HTMLElement) doc.activeElement.blur();
     const c = host.getCanvas();
@@ -90,6 +96,16 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
     nativePause = p;
     if (changed) emit.nativePauseChange(p);
     if (broadcast) broadcastStreamingPause(p);
+  };
+  const clearPauseAudio = (): void => {
+    setNativePause(null);
+    audioRuntime.fadeIn?.(0);
+  };
+  const resetAttemptState = (nextAttempt: number | null): void => {
+    [resyncAttempt, resyncGen, resyncPaused] = [nextAttempt, 0, false];
+    inputBridge.resetDecodeContext();
+    extBurst.reset();
+    clearPauseAudio();
   };
   let resync: ReturnType<typeof mountResyncCoordinator> | null = null;
 
@@ -183,11 +199,11 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
     onWorkerError: (message) => failBoot(`Core worker failed: ${message}`),
   });
 
-  let [disposed, detach]: [boolean, Array<() => void>] = [false, []];
-  const listen = (t: EventTarget, type: string, fn: (ev: Event) => void): void =>
-    void [t.addEventListener(type, fn), detach.push(() => t.removeEventListener(type, fn))];
+  let disposed = false;
+  const { listen, dispose: disposeListeners } = hubLib.createListenerBag();
 
   const resControl = mountDesktopResolutionControl({ doc, storage: opts.storage, anchor: predictorSetting });
+  const hasStreamHook = Boolean(opts.onStreamingGuest || opts.hub);
   const session = new EngineSession({
     host,
     inputSab,
@@ -199,29 +215,31 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
     ensureAudioStarted: () => audioRuntime.ensureStarted(),
     deferRestoreUntilReady: true,
     pushHostSnapshot: (f, b) => resync?.pushHostSnapshot(f, b) ?? Promise.resolve(false),
-    onStreamingGuest: opts.onStreamingGuest || opts.hub ? emit.streamingGuest : undefined,
+    onStreamingGuest: hasStreamHook ? emit.streamingGuest : undefined,
     onSpectating: (attemptId: number) => {
       const [view, slot] = [controller.getLatestView(), controller.getLocalSlot()];
-      const inAtt = Boolean(
-        view && slot !== null && (view.attemptSlots?.includes(slot) ?? view.seats[slot]?.pid != null),
-      );
-      if ((opts.onStreamingGuest || opts.hub) && (view?.mode === 'streaming' || !inAtt)) return;
+      if (hasStreamHook && (view?.mode === 'streaming' || !hubLib.isSeatInAttempt(view, slot))) return;
       emit.bootRejected(attemptId);
       showOverlay();
       onStatus(`Match #${attemptId} is in progress and you do not hold a seat in it.`);
     },
     onBootFailed: failBoot,
     onTornDown: () => {
-      [retryInFlight, resyncPaused, resyncGen, resyncAttempt, runningText] = [false, false, 0, null, ''];
-      void [inputBridge.resetDecodeContext(), extBurst.reset()];
-      void [setNativePause(null), audioRuntime.fadeIn?.(0), syncStallClear(), showOverlay()];
+      [retryInFlight, runningText] = [false, ''];
+      resetAttemptState(null);
+      syncStallClear();
+      showOverlay();
       if (perfReadout) perfReadout.textContent = 'Idle';
       onStatus('Match ended — back in the lobby.');
     },
   });
 
-  const onPauseStateChange = (p: boolean) =>
-    void [(resyncPaused = p), p && setNativePause(null), p ? audioRuntime.fadeOut?.(30) : audioRuntime.fadeIn?.(30)];
+  const onPauseStateChange = (p: boolean) => {
+    resyncPaused = p;
+    if (p) setNativePause(null);
+    if (p) audioRuntime.fadeOut?.(30);
+    else audioRuntime.fadeIn?.(30);
+  };
   resync = mountResyncCoordinator({
     doc,
     transport,
@@ -231,25 +249,22 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
     getAttemptId: () => session.getEngineAttemptId(),
     onPauseStateChange,
     onResyncPhaseChange: emit.resyncPhaseChange,
-    onResyncCompleted: (f, g) =>
-      void [
-        (resyncGen = g),
-        inputBridge.resetDecodeContext(),
-        extBurst.reset(),
-        sync.resetResyncBaseline(f),
-        session.clearRemoteInputs(),
-        emit.resyncCompleted(f, g),
-      ],
+    onResyncCompleted: (f, g) => {
+      resyncGen = g;
+      inputBridge.resetDecodeContext();
+      extBurst.reset();
+      sync.resetResyncBaseline(f);
+      session.clearRemoteInputs();
+      emit.resyncCompleted(f, g);
+    },
     onStatus,
-    onCommitTimeout: () =>
-      void [
-        (resyncPaused = false),
-        setNativePause(null),
-        audioRuntime.fadeIn?.(0),
-        host.stop(),
-        failBoot('Resync confirmation failed — match stopped.'),
-        stallRecovery.show('Resync commit failed — Retry or Return to Lobby.'),
-      ],
+    onCommitTimeout: () => {
+      resyncPaused = false;
+      clearPauseAudio();
+      host.stop();
+      failBoot('Resync confirmation failed — match stopped.');
+      stallRecovery.show('Resync commit failed — Retry or Return to Lobby.');
+    },
   });
 
   const inputBridge = createLiveInputBridge({
@@ -275,20 +290,12 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
   });
 
   let lastLibraryKey = '';
-  const isHostPlay = (view: RoomView | null, slot: number | null) =>
-    soloRequested || !view || (slot !== null && isRoomHost(view, slot));
-  const resolveLibraryRole = () => {
-    if (soloRequested) return { isHost: true, isSpectator: false };
-    const view = controller.getLatestView();
-    const localSlot = controller.getLocalSlot();
-    return view && localSlot === null
-      ? { isHost: false, isSpectator: true }
-      : { isHost: isHostPlay(view, localSlot), isSpectator: false };
-  };
+  const resolveLibraryRole = () =>
+    hubLib.resolvePlayRole(soloRequested, controller.getLatestView(), controller.getLocalSlot(), isRoomHostSlot);
 
   const applyLoadedRom = (record: LoadedRomRecord): Promise<void> => {
     const view = controller.getLatestView();
-    const isGuest = !soloRequested && view !== null && !isRoomHost(view, controller.getLocalSlot());
+    const isGuest = !soloRequested && view !== null && !isRoomHostSlot(view, controller.getLocalSlot());
     const matchesHost = !isGuest || !view.romSha256 || record.sha256 === view.romSha256;
     if (startMatchBtn) startMatchBtn.disabled = false;
     emit.ownRomHashed(matchesHost);
@@ -329,7 +336,7 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
   const syncPredictorVisibility = (): void => {
     const [view, localSlot] = [controller.getLatestView(), controller.getLocalSlot()];
     const mode = view
-      ? isRoomHost(view, localSlot)
+      ? isRoomHostSlot(view, localSlot)
         ? hostModeToGameMode(modeSelect?.value, view.mode)
         : view.mode
       : 'rollback';
@@ -385,15 +392,18 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
         onStatus('Retrying match connection…');
         return;
       }
-      if (soloRequested || isRoomHost(view, controller.getLocalSlot())) onStartMatch();
+      if (soloRequested || isRoomHostSlot(view, controller.getLocalSlot())) onStartMatch();
       else onStatus('Waiting for the host to start a new match.');
     },
     onReturnToLobby: () => {
       [retryInFlight, resyncPaused] = [false, false];
-      void [setNativePause(null), audioRuntime.fadeIn?.(0), stallRecovery.clear()];
-      void [session.abortAttempt(), showOverlay(), emit.returnToLobby()];
+      clearPauseAudio();
+      stallRecovery.clear();
+      session.abortAttempt();
+      showOverlay();
+      emit.returnToLobby();
       const v = controller.getLatestView();
-      if (v) setShown(hostControls, isRoomHost(v, controller.getLocalSlot()));
+      if (v) setShown(hostControls, isRoomHostSlot(v, controller.getLocalSlot()));
       onStatus('Returned to lobby.');
     },
   });
@@ -402,22 +412,17 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
     listen(roomBtn, 'click', () => {
       if (!romOverlay || (session.getEngineAttemptId() ?? 0) > 0) return; // a real attempt owns the screen
       const open = Boolean(romOverlay.hidden);
-      void [emit.previewToggle(open), setOverlay(open, true), !open && focusGame()];
+      emit.previewToggle(open);
+      setOverlay(open, true);
+      if (!open) focusGame();
     });
 
   return {
     applyRoomView(view: RoomView): void {
       const hostSeat = view.matchHostSlot !== null ? (view.seats[view.matchHostSlot] ?? null) : null;
       if (view.attemptId !== resyncAttempt) {
-        [resyncAttempt, resyncGen, resyncPaused, lastStreamPeerKey, lastRemotePeersKey] = [
-          view.attemptId,
-          0,
-          false,
-          '',
-          '',
-        ];
-        void [inputBridge.resetDecodeContext(), extBurst.reset()];
-        void [setNativePause(null), audioRuntime.fadeIn?.(0)];
+        [lastStreamPeerKey, lastRemotePeersKey] = ['', ''];
+        resetAttemptState(view.attemptId);
       } else if (
         view.state !== 'playing' ||
         (view.mode === 'streaming' && !session.isStreamingHost() && hostSeat !== null && !hostSeat.connected)
@@ -426,29 +431,25 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
         setNativePause(null);
       }
       if (view.state === 'playing') {
-        const localSlotNow = controller.getLocalSlot();
-        const rpKey =
-          view.seats
-            .map((s) => (s.slot === localSlotNow ? '' : `${s.slot}:${s.connected ? s.seatGeneration : -1}`))
-            .join(',') +
-          '|' +
-          (view.sfuPeers ?? []).map((p) => `${p.slot}:${p.sessionId}`).join(',');
-        if (rpKey !== lastRemotePeersKey && ((lastRemotePeersKey = rpKey), true)) extBurst.reset();
+        const rpKey = hubLib.buildRoomPeerKey(view, controller.getLocalSlot());
+        if (rpKey !== lastRemotePeersKey) {
+          lastRemotePeersKey = rpKey;
+          extBurst.reset();
+        }
       }
       sync.syncRoomView(view);
       resync?.syncRoomView(view);
       session.applyRoomView(view);
       if (view.state === 'playing' && view.mode === 'streaming' && session.isStreamingHost()) {
-        const seatsKey = view.seats.map((s) => `${s.slot}:${s.connected ? s.seatGeneration : -1}`).join(',');
-        const peersKey = (view.sfuPeers ?? []).map((p) => `${p.slot}:${p.sessionId}`).join(',');
-        const peerKey = `${seatsKey}|${peersKey}`;
-        if (peerKey !== lastStreamPeerKey && ((lastStreamPeerKey = peerKey), true) && nativePause !== null) {
-          broadcastStreamingPause(nativePause);
+        const peerKey = hubLib.buildRoomPeerKey(view);
+        if (peerKey !== lastStreamPeerKey) {
+          lastStreamPeerKey = peerKey;
+          if (nativePause !== null) broadcastStreamingPause(nativePause);
         }
       }
       const localSlot = controller.getLocalSlot();
       if (localSlot !== null && localSlot >= 0) opts.gamepadManager?.setPlayerSlot(localSlot);
-      const isHost = isRoomHost(view, localSlot);
+      const isHost = isRoomHostSlot(view, localSlot);
       setShown(hostControls, isHost && (view.state !== 'playing' || session.getEngineAttemptId() === null));
       syncPredictorVisibility();
       syncDelayEffective();
@@ -489,9 +490,9 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
     getBootInfo: () => session.getBootInfo(),
     dispose(): void {
       void [(disposed = true), setNativePause(null)];
-      for (const off of [unsubControl, ...detach.splice(0)]) off();
-      for (const d of [stallRecovery, resync, sync, inputBridge, romLoader, session, audioRuntime, resControl])
-        d?.dispose();
+      unsubControl();
+      disposeListeners();
+      hubLib.disposeAll([stallRecovery, resync, sync, inputBridge, romLoader, session, audioRuntime, resControl]);
     },
   };
 }
