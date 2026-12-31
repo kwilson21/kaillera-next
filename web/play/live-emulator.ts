@@ -46,7 +46,10 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
     setShown(gameScreen, !show);
     setShown(toolbar, bar);
   };
-  const showOverlay = (): void => void [emit.shellEvent({ type: 'RETURN_TO_LOBBY' }), setOverlay(true)];
+  const showOverlay = (): void => {
+    emit.shellEvent({ type: 'RETURN_TO_LOBBY' });
+    setOverlay(true);
+  };
   let retryInFlight = false;
   const aid = () => controller.getLatestView()?.attemptId ?? null;
   const failBoot = (m: string): void => {
@@ -58,17 +61,12 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
   const focusGame = (): void => {
     if (doc.activeElement instanceof HTMLElement) doc.activeElement.blur();
     const c = host.getCanvas();
-    void [(c.tabIndex = 0), c.focus()];
+    c.tabIndex = 0;
+    c.focus();
   };
 
   let runningText = '';
-  const describeRunning = (): string => {
-    const info = session.getBootInfo();
-    if (!info) return 'Running';
-    const players = popcount(info.activeSlotMask);
-    const mode = info.mode === 'lockstep' ? 'Classic' : 'Rollback';
-    return `Running ${info.rom.name} (${players === 1 ? 'Solo 0f' : `${players}P ${mode} ${info.delayFrames}f`})`;
-  };
+  const describeRunning = (): string => hubLib.formatRunningLabel(session.getBootInfo(), popcount);
 
   const rttMeter = autoDelay.createPeerRttMeter(
     transport,
@@ -112,9 +110,14 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
   const sync = new LiveNetplaySync({
     transport,
     getLocalSlot: () => controller.getLocalSlot(),
-    onDesyncNotice: (notice) => void [controller.handleDesyncNotice(notice), resync?.onDesyncNotice(notice)],
-    onSealTailInput: (a, s, f, inp) =>
-      void [opts.onRecoveredRemoteInput?.(a, s, f, inp), session.routeRemoteInput(a, s, f, inp)],
+    onDesyncNotice: (notice) => {
+      controller.handleDesyncNotice(notice);
+      resync?.onDesyncNotice(notice);
+    },
+    onSealTailInput: (a, s, f, inp) => {
+      opts.onRecoveredRemoteInput?.(a, s, f, inp);
+      session.routeRemoteInput(a, s, f, inp);
+    },
     onGapAsk: (a, f, t, ff, tf) => session.routeGapAsk(a, f, t, ff, tf),
   });
 
@@ -280,14 +283,7 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
     getResyncGen: () => resyncGen,
     onRemoteInput: opts.onRemoteInput,
   });
-  const unsubControl = transport.onControl((fromSlot, msg) => {
-    if (msg.type !== 'native-pause') return;
-    const view = controller.getLatestView();
-    if (!view || view.state !== 'playing' || view.mode !== 'streaming') return;
-    if (msg.attemptId !== view.attemptId || fromSlot !== view.matchHostSlot) return;
-    if (controller.getLocalSlot() === view.matchHostSlot) return;
-    setNativePause(msg.pause);
-  });
+  const unsubControl = transport.onControl((f, m) => hubLib.applyNativePauseControl(m, f, controller, setNativePause));
 
   let lastLibraryKey = '';
   const resolveLibraryRole = () =>
@@ -489,7 +485,8 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
     readSessionSave: (ms) => (disposed ? Promise.resolve(null) : (host.readSessionSave?.(ms) ?? Promise.resolve(null))),
     getBootInfo: () => session.getBootInfo(),
     dispose(): void {
-      void [(disposed = true), setNativePause(null)];
+      disposed = true;
+      setNativePause(null);
       unsubControl();
       disposeListeners();
       hubLib.disposeAll([stallRecovery, resync, sync, inputBridge, romLoader, session, audioRuntime, resControl]);
