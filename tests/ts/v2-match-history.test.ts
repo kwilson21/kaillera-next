@@ -1019,4 +1019,37 @@ describe('M3 MatchKrecStore, MatchHistoryBinder, R1 & R4 UI contracts', () => {
     // Oldest entry (1) must be evicted, NOT newest (3)
     assert.deepEqual([store.has(1), store.has(2), store.has(3), store.has(4)], [false, true, true, true]);
   });
+
+  it('MatchHistoryBinder attaches Authorization Bearer header to GET /matches when token is present and omits it when null or empty', async () => {
+    const { doc } = makeFakeHistoryDoc();
+    const store = createMatchKrecStore();
+    const captured: Array<{ url: string; auth: string | null }> = [];
+    let currentToken: string | null = 'member-tok-123';
+
+    const binder = mountMatchHistoryBinder({
+      doc,
+      roomId: 'ROOM99',
+      fetchImpl: async (input, init) => {
+        const url = typeof input === 'string' ? input : String(input);
+        const headers = new Headers(init?.headers);
+        captured.push({ url, auth: headers.get('authorization') });
+        return new Response(JSON.stringify({ roomId: 'ROOM99', matches: [] }), { status: 200 });
+      },
+      matchKrecStore: store,
+      getAuthToken: () => currentToken,
+    });
+    cleanups.push(() => binder.dispose());
+
+    await binder.refresh();
+    currentToken = null;
+    await binder.refresh();
+    currentToken = '';
+    await binder.refresh();
+
+    assert.deepEqual(captured, [
+      { url: '/api/v2/rooms/ROOM99/matches', auth: 'Bearer member-tok-123' },
+      { url: '/api/v2/rooms/ROOM99/matches', auth: null },
+      { url: '/api/v2/rooms/ROOM99/matches', auth: null },
+    ]);
+  });
 });
