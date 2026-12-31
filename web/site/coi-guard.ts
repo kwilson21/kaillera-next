@@ -144,7 +144,7 @@ export async function ensureCrossOriginIsolation(env?: CoiGuardEnv): Promise<boo
   }
 }
 
-export async function bootIsolatedPage(mount: () => void | Promise<unknown>, env?: CoiGuardEnv): Promise<void> {
+export async function bootIsolatedPage(mount: () => void | Promise<void>, env?: CoiGuardEnv): Promise<void> {
   if (await ensureCrossOriginIsolation(env)) return;
   await mount();
 }

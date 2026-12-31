@@ -1,4 +1,4 @@
-import type { LandingDocument, LandingEl } from './landing-io.ts';
+import type { LandingDocument } from './landing-io.ts';
 
 export interface CreateRoomChoice {
   readonly password?: string | undefined;

@@ -135,14 +135,14 @@ export class LobbyClient {
       };
     }
 
-    const payload: Record<string, unknown> = {
+    const basePayload = {
       roomName: validated.roomName,
       mode: validated.mode,
       listed: validated.listed,
       hasPassword: Boolean(validated.password),
       captureAllowed: validated.captureAllowed,
     };
-    if (validated.password !== undefined) payload.password = validated.password;
+    const payload = validated.password !== undefined ? { ...basePayload, password: validated.password } : basePayload;
     const res = await this.fetchImpl(`${this.baseUrl}/api/v2/rooms`, {
       method: 'POST',
       headers: {
@@ -293,8 +293,11 @@ export function mountLobbyDom(
       engineVersion: parseEngineVersion(engineSelect.value),
       listed: listedCheckbox.checked,
       captureAllowed: captureCheckbox.checked,
-      ...(pw.length > 0 ? { hasPassword: true, password: pw } : {}),
     };
+    if (pw.length > 0) {
+      request.hasPassword = true;
+      request.password = pw;
+    }
 
     statusEl.textContent = `Creating ${request.engineVersion} room…`;
     void client
