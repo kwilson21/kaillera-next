@@ -6,7 +6,8 @@
  *   2. 4P Full-Mesh WebRTC DataChannels (slot 0 <-> slots 1, 2, 3)
  *   3. SFU (`KN_G6_SFU=livekit` | `cloudflare-realtime` | `loopback`)
  *      - `livekit`: OpenOrange + LiveKit SFU (`livekit/livekit-server`, production `LiveKitAdapter` + `signLiveKitJwt`)
- *      - `cloudflare-realtime`: Cloudflare Realtime SFU (production `CfRealtimeAdapter` + `SfuCredentialBroker.proxyCloudflareRealtime`)
+ *      - `cloudflare-realtime`: Cloudflare Realtime SFU (production `CfRealtimeAdapter` + either direct
+ *        `SfuCredentialBroker.proxyCloudflareRealtime` or live Worker `/api/v2/sfu/cf/*` via `CF_REALTIME_WORKER_URL`)
  *      - Max surviving control-message size: valid `ControlMessageSchema` messages (`confirmed-hash` carrying a
  *        64 KiB `pageHashesB64`), byte-exact via SHA-256, asserted >= 65,536 bytes.
  *      - A real transfer through the production `ResumableTransferSender` / `ResumableTransferReceiver`
@@ -27,6 +28,7 @@
  */
 import assert from 'node:assert/strict';
 import { SfuCredentialBroker, signLiveKitJwt } from '../../worker/src/sfu/provider.ts';
+import { provisionCfWorkerRoom } from './lib-cf-worker-room.mjs';
 import {
   failClosed,
   HTML_TYPE,
@@ -49,6 +51,7 @@ const LIVEKIT_API_SECRET = process.env.LIVEKIT_API_SECRET ?? 'devsecret_devsecre
 const CF_REALTIME_ENDPOINT = process.env.CF_REALTIME_ENDPOINT ?? 'https://rtc.live.cloudflare.com/v1';
 const CF_REALTIME_APP_ID = (process.env.CF_REALTIME_APP_ID ?? '').trim();
 const CF_REALTIME_API_TOKEN = (process.env.CF_REALTIME_API_TOKEN ?? '').trim();
+const CF_REALTIME_WORKER_URL = (process.env.CF_REALTIME_WORKER_URL ?? '').trim();
 const PING_SAMPLES = readNumberEnv('KN_G6_SAMPLES', 60, 1);
 const WATCHDOG_MS = readNumberEnv('KN_WATCHDOG_MS', 90_000, 1000);
 // The floor must sit well above the sender's 256 KiB high-water mark: a payload that never exceeds it can finish
@@ -75,35 +78,52 @@ function isLocalHttpEndpoint(rawUrl) {
 }
 
 let cfBroker = null;
+let cfWorkerBaseUrl = '';
 if (LOOPBACK) {
   console.error(
     '*** KN_G6_SFU=loopback: NO real SFU is involved. This run exercises the runner and its mutants only; ' +
       'its numbers are NOT G6 evidence. ***',
   );
 } else if (IS_CF) {
-  if (!CF_REALTIME_APP_ID || !CF_REALTIME_API_TOKEN) {
-    failClosed('Cloudflare Realtime SFU requires CF_REALTIME_APP_ID and CF_REALTIME_API_TOKEN.');
+  const hasAnyDirectCred = Boolean(CF_REALTIME_APP_ID || CF_REALTIME_API_TOKEN);
+  if (hasAnyDirectCred || !CF_REALTIME_WORKER_URL) {
+    if (!CF_REALTIME_APP_ID || !CF_REALTIME_API_TOKEN) {
+      failClosed(
+        'Cloudflare Realtime SFU requires CF_REALTIME_APP_ID and CF_REALTIME_API_TOKEN (or CF_REALTIME_WORKER_URL).',
+      );
+    }
+    let parsedEndpoint;
+    try {
+      parsedEndpoint = new URL(CF_REALTIME_ENDPOINT);
+    } catch {
+      failClosed(`CF_REALTIME_ENDPOINT is not a valid URL (got "${CF_REALTIME_ENDPOINT}").`);
+    }
+    if (parsedEndpoint.protocol !== 'https:' && parsedEndpoint.protocol !== 'http:') {
+      failClosed(`CF_REALTIME_ENDPOINT must use http:// or https:// (got "${CF_REALTIME_ENDPOINT}").`);
+    }
+    cfBroker = new SfuCredentialBroker({
+      primaryProvider: 'cloudflare-realtime',
+      cfRealtimeEndpoint: CF_REALTIME_ENDPOINT,
+      cfRealtimeAppId: CF_REALTIME_APP_ID,
+      cfRealtimeApiToken: CF_REALTIME_API_TOKEN,
+      fetchFn: (input, init) => {
+        const timeoutSig = AbortSignal.timeout(CF_HTTP_TIMEOUT_MS);
+        const signal = init?.signal ? AbortSignal.any([init.signal, timeoutSig]) : timeoutSig;
+        return fetch(input, { ...init, signal });
+      },
+    });
+  } else {
+    let parsedWorker;
+    try {
+      parsedWorker = new URL(CF_REALTIME_WORKER_URL);
+    } catch {
+      failClosed(`CF_REALTIME_WORKER_URL is not a valid URL (got "${CF_REALTIME_WORKER_URL}").`);
+    }
+    if (parsedWorker.protocol !== 'https:' && parsedWorker.protocol !== 'http:') {
+      failClosed(`CF_REALTIME_WORKER_URL must use http:// or https:// (got "${CF_REALTIME_WORKER_URL}").`);
+    }
+    cfWorkerBaseUrl = parsedWorker.origin + parsedWorker.pathname.replace(/\/+$/, '');
   }
-  let parsedEndpoint;
-  try {
-    parsedEndpoint = new URL(CF_REALTIME_ENDPOINT);
-  } catch {
-    failClosed(`CF_REALTIME_ENDPOINT is not a valid URL (got "${CF_REALTIME_ENDPOINT}").`);
-  }
-  if (parsedEndpoint.protocol !== 'https:' && parsedEndpoint.protocol !== 'http:') {
-    failClosed(`CF_REALTIME_ENDPOINT must use http:// or https:// (got "${CF_REALTIME_ENDPOINT}").`);
-  }
-  cfBroker = new SfuCredentialBroker({
-    primaryProvider: 'cloudflare-realtime',
-    cfRealtimeEndpoint: CF_REALTIME_ENDPOINT,
-    cfRealtimeAppId: CF_REALTIME_APP_ID,
-    cfRealtimeApiToken: CF_REALTIME_API_TOKEN,
-    fetchFn: (input, init) => {
-      const timeoutSig = AbortSignal.timeout(CF_HTTP_TIMEOUT_MS);
-      const signal = init?.signal ? AbortSignal.any([init.signal, timeoutSig]) : timeoutSig;
-      return fetch(input, { ...init, signal });
-    },
-  });
 } else {
   // Verify the LiveKit HTTP endpoint is reachable before launching browsers (fail-closed K4).
   // A server that accepts the connection but never answers must fail closed, not hang the runner (AGENTS.md:24).
@@ -157,7 +177,7 @@ const HTML_PAGE = `<!doctype html>
 </html>`;
 
 async function handleCfProxy(req, res, urlPath) {
-  if (!cfBroker || !urlPath.startsWith('/cf-sfu/')) {
+  if ((!cfBroker && !cfWorkerBaseUrl) || !urlPath.startsWith('/cf-sfu/')) {
     res.writeHead(404);
     res.end('Not found');
     return;
@@ -181,7 +201,21 @@ async function handleCfProxy(req, res, urlPath) {
   }
   const bodyText = Buffer.concat(chunks).toString('utf8');
   try {
-    const upstream = await cfBroker.proxyCloudflareRealtime(subpath, bodyText);
+    let upstream;
+    if (cfWorkerBaseUrl) {
+      const headers = { 'Content-Type': req.headers['content-type'] ?? 'application/json' };
+      if (typeof req.headers.authorization === 'string' && req.headers.authorization.length > 0) {
+        headers.Authorization = req.headers.authorization;
+      }
+      upstream = await fetch(`${cfWorkerBaseUrl}/api/v2/sfu/cf/${subpath}`, {
+        method: req.method,
+        headers,
+        body: bodyText,
+        signal: AbortSignal.timeout(CF_HTTP_TIMEOUT_MS),
+      });
+    } else {
+      upstream = await cfBroker.proxyCloudflareRealtime(subpath, bodyText);
+    }
     const respText = await upstream.text();
     res.writeHead(upstream.status, {
       'Content-Type': upstream.headers.get('content-type') ?? 'application/json',
@@ -231,15 +265,6 @@ async function mintTokens(roomId, count) {
 }
 
 const suffix = Date.now().toString(36).toUpperCase().slice(-6);
-const room2p = `G62P${suffix}`;
-const room4p = `G64P${suffix}`;
-const roomSize = `G6SZ${suffix}`;
-const [tokens2p, tokens4p, tokensSize] = await Promise.all([
-  mintTokens(room2p, 2),
-  mintTokens(room4p, 4),
-  mintTokens(roomSize, 2),
-]);
-
 const transferPass = (t) =>
   t.status === 'complete' &&
   t.shaOk &&
@@ -252,7 +277,39 @@ const providerName = IS_CF ? 'cloudflare-realtime' : 'openorange-livekit';
 
 let browser;
 let failure = null;
+const roomCleanups = [];
 try {
+  let room2p = `G62P${suffix}`;
+  let room4p = `G64P${suffix}`;
+  let roomSize = `G6SZ${suffix}`;
+  let tokens2p;
+  let tokens4p;
+  let tokensSize;
+  let cfIceServers =
+    IS_CF && !isLocalHttpEndpoint(CF_REALTIME_ENDPOINT) ? [{ urls: 'stun:stun.cloudflare.com:3478' }] : [];
+  if (cfWorkerBaseUrl) {
+    const [pSize, p2p, p4p] = await Promise.all([
+      provisionCfWorkerRoom(cfWorkerBaseUrl, 2),
+      provisionCfWorkerRoom(cfWorkerBaseUrl, 2),
+      provisionCfWorkerRoom(cfWorkerBaseUrl, 4),
+    ]);
+    roomCleanups.push(pSize.cleanup, p2p.cleanup, p4p.cleanup);
+    roomSize = pSize.roomId;
+    room2p = p2p.roomId;
+    room4p = p4p.roomId;
+    tokensSize = pSize.tokens;
+    tokens2p = p2p.tokens;
+    tokens4p = p4p.tokens;
+    if (p2p.iceServers.length > 0) cfIceServers = p2p.iceServers;
+    else if (!isLocalHttpEndpoint(cfWorkerBaseUrl)) cfIceServers = [{ urls: 'stun:stun.cloudflare.com:3478' }];
+    else cfIceServers = [];
+  } else {
+    [tokens2p, tokens4p, tokensSize] = await Promise.all([
+      mintTokens(room2p, 2),
+      mintTokens(room4p, 4),
+      mintTokens(roomSize, 2),
+    ]);
+  }
   browser = await launchGateChromium();
   const page = await browser.newPage();
   page.on('pageerror', (e) => console.error('[G6 pageerror]', e.message));
@@ -263,8 +320,7 @@ try {
       sfuBackend: SFU_BACKEND,
       livekitUrl: LIVEKIT_URL,
       cfProxyUrl: IS_CF ? `${server.baseUrl}/cf-sfu` : null,
-      cfIceServers:
-        IS_CF && !isLocalHttpEndpoint(CF_REALTIME_ENDPOINT) ? [{ urls: 'stun:stun.cloudflare.com:3478' }] : [],
+      cfIceServers,
       loopback: LOOPBACK,
       loopbackMaxPacketBytes: LOOPBACK_MAX_PACKET_BYTES,
       mutant: MUTANT,
@@ -301,7 +357,7 @@ try {
     notGateEvidence: LOOPBACK,
     mutant: MUTANT || null,
     livekitUrl: IS_LIVEKIT ? LIVEKIT_URL : null,
-    cfRealtimeEndpoint: IS_CF ? CF_REALTIME_ENDPOINT : null,
+    cfRealtimeEndpoint: IS_CF ? cfWorkerBaseUrl || CF_REALTIME_ENDPOINT : null,
     maxSurvivingMsgBytes: size.maxSurvivingMsgBytes,
     sizeProbes: size.probes,
     sfuTransfer,
@@ -356,6 +412,7 @@ try {
   );
 } finally {
   if (browser) await browser.close();
+  await Promise.allSettled(roomCleanups.map((fn) => fn()));
   server.close();
 }
 process.exit(failure ? 1 : 0);

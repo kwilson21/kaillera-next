@@ -181,7 +181,7 @@ async function connectAdapters(cfg, roomId, tokens) {
           provider: 'cloudflare-realtime',
           endpointUrl: cfg.cfProxyUrl,
           sessionId: roomId,
-          token: 'g6-bench-proxy',
+          token: tokens[slot] || 'g6-bench-proxy',
           role: 'player',
           expiresAtMs: Date.now() + 600_000,
           iceServers: cfg.cfIceServers,

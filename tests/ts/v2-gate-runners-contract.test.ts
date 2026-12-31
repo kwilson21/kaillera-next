@@ -465,6 +465,8 @@ test('anti-duplication (static, weak by design): migrated runners use the shared
   assert.match(g6Runner, /'cloudflare-realtime'/);
   assert.match(g6Runner, /CfRealtimeAdapter/);
   assert.match(g6Runner, /proxyCloudflareRealtime/);
+  assert.match(g6Runner, /CF_REALTIME_WORKER_URL/);
+  assert.match(g6Runner, /provisionCfWorkerRoom/);
   const g6Page = readFileSync(join(BROWSER_DIR, 'v2-sfu-datachannel-bench-page.mjs'), 'utf8');
   assert.match(g6Page, /CfRealtimeAdapter/);
   assert.match(g6Page, /syncRemotePeers/);
@@ -534,5 +536,19 @@ test(
     const badChoice = await runNode([runner], { KN_G6_SFU: 'invalid-sfu' });
     assert.equal(badChoice.code, 1);
     assert.match(badChoice.stderr, /K4 FAIL-CLOSED: KN_G6_SFU="invalid-sfu" is invalid/);
+
+    const badWorkerUrl = await runNode([runner], {
+      KN_G6_SFU: 'cloudflare-realtime',
+      CF_REALTIME_WORKER_URL: 'ftp://invalid-worker.example',
+    });
+    assert.equal(badWorkerUrl.code, 1);
+    assert.match(badWorkerUrl.stderr, /K4 FAIL-CLOSED: CF_REALTIME_WORKER_URL/);
+
+    const unreachableWorker = await runNode([runner], {
+      KN_G6_SFU: 'cloudflare-realtime',
+      CF_REALTIME_WORKER_URL: 'http://127.0.0.1:1',
+    });
+    assert.equal(unreachableWorker.timedOut, false);
+    assert.equal(unreachableWorker.code, 1);
   },
 );
