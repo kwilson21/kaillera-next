@@ -1249,3 +1249,84 @@ def test_non_ascii_admin_key_and_room_password_do_not_raise_type_error(monkeypat
     assert signaling._password_ok(room, "wrong-🔑") is False
     assert signaling._password_ok(room, "secret-🔑") is True
     assert signaling._password_ok(room, None) is False
+
+
+@pytest.mark.parametrize("path_tpl", ["/join?room={code}", "/play.html?room={code}"])
+def test_sec007_og_enrichment_requires_listed_unpassworded_room_and_rate_limits_misses(monkeypatch, path_tpl):
+    """V1 /join and /play.html must match nonexistent-room OG and enforce room-lookup-miss for private/pw rooms."""
+    from collections import OrderedDict
+
+    from src import ratelimit
+    from src.api import app as appmod
+    from src.api import signaling
+
+    monkeypatch.setattr(ratelimit, "_disabled", False)
+    monkeypatch.setattr(ratelimit, "_counters", OrderedDict())
+    monkeypatch.setattr(ratelimit, "_warned", {})
+    monkeypatch.setattr(appmod, "rooms", {})
+
+    unlisted = signaling.Room(owner="s0", room_name="SecretUnlisted", game_id="ssb64", password=None, max_players=4)
+    unlisted.listed = False
+    unlisted.players["p0"] = {"socketId": "s0", "playerName": "HiddenHost"}
+
+    passworded = signaling.Room(owner="s1", room_name="SecretPw", game_id="ssb64", password="pw", max_players=4)
+    passworded.listed = True
+    passworded.players["p1"] = {"socketId": "s1", "playerName": "PwHost"}
+
+    public = signaling.Room(owner="s2", room_name="PublicRoom", game_id="ssb64", password=None, max_players=4)
+    public.listed = True
+    public.players["p2"] = {"socketId": "s2", "playerName": "VisibleHost"}
+
+    appmod.rooms["UNLIST"] = unlisted
+    appmod.rooms["PWROOM"] = passworded
+    appmod.rooms["PUBROM"] = public
+
+    client = TestClient(appmod.create_app())
+
+    def head_of(resp) -> str:
+        return resp.text.split("</head>", 1)[0]
+
+    # Public listed unpassworded room still enriches OG and does not consume room-lookup-miss.
+    pub_resp = client.get(path_tpl.format(code="PUBROM"))
+    assert pub_resp.status_code == 200
+    pub_head = head_of(pub_resp)
+    assert "VisibleHost" in pub_head
+    assert "ssb64-play.jpg" in pub_head
+    assert "PUBROM" in pub_head
+    assert not ratelimit._counters
+
+    # Missing, unlisted, and listed+passworded rooms all return identical generic OG.
+    miss_resp = client.get(path_tpl.format(code="NOPE01"))
+    unlisted_resp = client.get(path_tpl.format(code="UNLIST"))
+    pw_resp = client.get(path_tpl.format(code="PWROOM"))
+    for resp, forbidden in (
+        (unlisted_resp, ("HiddenHost", "SecretUnlisted", "UNLIST", "ssb64-play.jpg")),
+        (pw_resp, ("PwHost", "SecretPw", "PWROOM", "ssb64-play.jpg")),
+    ):
+        assert resp.status_code == 200
+        head = head_of(resp)
+        assert head == head_of(miss_resp)
+        for token in forbidden:
+            assert token not in head
+
+    # room-lookup-miss allows 5 misses per 60s; 3 already consumed above, 2 more succeed, 6th returns 429.
+    assert client.get(path_tpl.format(code="UNLIST")).status_code == 200
+    assert client.get(path_tpl.format(code="PWROOM")).status_code == 200
+    assert client.get(path_tpl.format(code="UNLIST")).status_code == 429
+    # Public room remains accessible even after miss budget is exhausted.
+    assert client.get(path_tpl.format(code="PUBROM")).status_code == 200
+
+
+def test_sec008_v1_build_wires_is_viewer_bounds_patch_fail_closed():
+    """build/build.sh must apply CVE-2025-9688 IS Viewer bounds patch fail-closed, documented in VENDORED.md."""
+    build_sh = (REPO_ROOT / "build/build.sh").read_text()
+    assert 'IS_VIEWER_PATCH="${PATCHES_DIR}/mupen64plus-is-viewer-bounds.patch"' in build_sh
+    assert 'if [ ! -s "${IS_VIEWER_PATCH}" ]; then' in build_sh
+    assert 'git apply --check "${IS_VIEWER_PATCH}"' in build_sh
+    assert 'git apply "${IS_VIEWER_PATCH}"' in build_sh
+    assert "FATAL: IS Viewer bounds patch failed" in build_sh
+    vendored = (REPO_ROOT / "web/static/VENDORED.md").read_text()
+    assert "CVE-2025-9688" in vendored
+    assert "mupen64plus-is-viewer-bounds.patch" in vendored
+    assert "mupen64plus_next_libretro.wasm" in vendored
+    assert "mupen64plus_next-wasm.data" in vendored
