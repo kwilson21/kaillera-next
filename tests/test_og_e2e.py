@@ -28,24 +28,34 @@ def test_homepage_og_tags(server_url):
     assert re.search(r'property="og:image" content=".*?/static/og/home\.png"', r.text)
 
 
+def _assert_generic_og(html: str) -> None:
+    """SEC-007: missing/private/passworded/expired rooms return generic homepage OG tags."""
+    assert _og(html, "title") == "kaillera-next"
+    assert re.search(r'property="og:description" content=".*Play retro games online', html)
+    image_url = _og(html, "image") or ""
+    assert image_url.endswith("/static/og/home.png")
+    assert _og(html, "image:type") == "image/png"
+    page_url = _og(html, "url") or ""
+    assert urlsplit(page_url).path == "/" and not urlsplit(page_url).query
+    assert 'name="twitter:card" content="summary_large_image"' in html
+    for prop in ("title", "description", "image", "url"):
+        val = _og(html, prop) or ""
+        for leaked in ("TESTROOM", "Come watch", "ssb64-play", "ssb64-watch"):
+            assert leaked not in val, f"og:{prop} leaked {leaked!r}: {val!r}"
+
+
 def test_play_invite_og_tags(server_url):
-    """Play invite link has dynamic OG meta tags: the room in the title, the game's play card as image."""
+    """SEC-007: nonexistent room play invite falls back to generic homepage OG tags."""
     r = requests.get(f"{server_url}/play.html?room=TESTROOM&game=ssb64", timeout=5, verify=False)
     assert r.status_code == 200
-    assert re.search(r'property="og:title" content=".*Ready to fight\? TESTROOM is waiting', r.text)
-    assert re.search(r'property="og:image" content=".*?/static/og/cards/ssb64-play\.jpg"', r.text)
-    assert 'property="og:image:type" content="image/jpeg"' in r.text
-    assert re.search(r'property="og:url" content=".*?/play\.html\?room=TESTROOM&amp;game=ssb64"', r.text)
-    assert 'name="twitter:card" content="summary_large_image"' in r.text
+    _assert_generic_og(r.text)
 
 
 def test_watch_invite_og_tags(server_url):
-    """Watch invite has watch text in title, the game's watch card as image, and spectate=1 in its URL."""
+    """SEC-007: nonexistent room watch invite falls back to generic homepage OG tags."""
     r = requests.get(f"{server_url}/play.html?room=TESTROOM&game=ssb64&spectate=1", timeout=5, verify=False)
     assert r.status_code == 200
-    assert re.search(r'property="og:title" content=".*Come watch', r.text)
-    assert re.search(r'property="og:image" content=".*?/static/og/cards/ssb64-watch\.jpg"', r.text)
-    assert re.search(r'property="og:url" content=".*spectate=1"', r.text)
+    _assert_generic_og(r.text)
 
 
 def test_og_image_loads(server_url):
