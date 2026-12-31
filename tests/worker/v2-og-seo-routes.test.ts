@@ -76,8 +76,8 @@ describe('V2 OG tag rewriter and SEO/icon routes', () => {
     assert.ok(j.includes(`${B}/api/v2/rooms/OG1234/og.jpg`) && j.includes(`${B}/join?room=OG1234&amp;spectate=1`));
     assert.ok(p.includes('Ready to fight? &quot;A&quot;&lt;&amp;&gt; is waiting · Super Smash Bros.'));
     assert.ok(p.includes(`${B}/play?room=OG1234`));
-    assert.ok(pw.includes('Ready to fight? PW1234 is waiting') && pw.includes(`${B}/static/og/home.png`));
-    assert.ok(!pw.includes('SecretHost') && !pw.includes('Super Smash Bros.'));
+    assert.ok(pw.includes('og:title" content="kaillera-next"') && pw.includes(`${B}/static/og/home.png`));
+    assert.ok(!pw.includes('PW1234 is waiting') && !pw.includes('SecretHost') && !pw.includes('Super Smash Bros.'));
     for (const x of [un, cl]) assert.ok(x.includes('og:title" content="kaillera-next"') && !x.includes('Super Smash'));
     assert.ok(un.includes('/static/og/home.png') && !un.includes('Bob'));
     assert.ok(cl.includes('/static/og/home.png') && !cl.includes('ClosedHost'));

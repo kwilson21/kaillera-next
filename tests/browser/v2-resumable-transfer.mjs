@@ -87,6 +87,83 @@ const installControlObserver = (mode) => {
     });
   }
 
+  const decodeControlPayload = (raw) => {
+    if (typeof raw === 'string') {
+      const envelope = JSON.parse(raw);
+      return {
+        fromSlot: envelope?.fromSlot ?? 0,
+        version: 3,
+        isBinary: false,
+        hasEnvelope: Boolean(envelope?.message),
+        message: envelope?.message ?? envelope,
+      };
+    }
+    const bytes =
+      raw instanceof Uint8Array
+        ? raw
+        : raw instanceof ArrayBuffer
+          ? new Uint8Array(raw)
+          : ArrayBuffer.isView(raw)
+            ? new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength)
+            : null;
+    if (!bytes || bytes.byteLength < 4) return null;
+    if (bytes[0] === 0x7b) {
+      const envelope = JSON.parse(new TextDecoder().decode(bytes));
+      return {
+        fromSlot: envelope?.fromSlot ?? 0,
+        version: 3,
+        isBinary: false,
+        hasEnvelope: Boolean(envelope?.message),
+        message: envelope?.message ?? envelope,
+      };
+    }
+    if (bytes[0] !== 0x4b || bytes[1] !== 0x43) return null;
+    const version = bytes[2];
+    const fromSlot = (bytes[3] >>> 6) & 0x03;
+    const opcode = bytes[3] & 0x3f;
+    if (opcode === 0x3f) {
+      return {
+        fromSlot,
+        version,
+        isBinary: true,
+        hasEnvelope: false,
+        message: JSON.parse(new TextDecoder().decode(bytes.subarray(4))),
+      };
+    }
+    if (opcode === 0x03 && bytes.byteLength >= 50) {
+      const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      const attemptId = dv.getUint32(4, false);
+      const recipient = bytes[8];
+      const offset = dv.getUint32(9, false);
+      const idLen = bytes[45];
+      const transferId = new TextDecoder().decode(bytes.subarray(46, 46 + idLen));
+      return {
+        fromSlot,
+        version,
+        isBinary: true,
+        hasEnvelope: false,
+        message: { type: 'transfer-chunk', attemptId, recipient, offset, transferId },
+      };
+    }
+    return null;
+  };
+
+  const encodeCancelEventData = (decoded, cancelPayload) => {
+    if (!decoded.isBinary) {
+      return JSON.stringify(
+        decoded.hasEnvelope ? { fromSlot: decoded.fromSlot, message: cancelPayload } : cancelPayload,
+      );
+    }
+    const body = new TextEncoder().encode(JSON.stringify(cancelPayload));
+    const packet = new Uint8Array(4 + body.byteLength);
+    packet[0] = 0x4b;
+    packet[1] = 0x43;
+    packet[2] = decoded.version;
+    packet[3] = ((decoded.fromSlot & 0x03) << 6) | 0x3f;
+    packet.set(body, 4);
+    return packet.buffer;
+  };
+
   const wrapControlDc = (dc) => {
     if (!dc || !isControl(dc.label) || dc.__knWrapped) return;
     dc.__knWrapped = true;
@@ -97,35 +174,32 @@ const installControlObserver = (mode) => {
 
     const interceptMsg = (ev) => {
       const st = globalThis.__knTransfer;
-      if (typeof ev.data === 'string') {
-        try {
-          const envelope = JSON.parse(ev.data);
-          const msg = envelope?.message ?? envelope;
-          if (msg?.type === 'rom-request') st.romRequests.push(msg.offset);
-          if (msg?.type === 'transfer-chunk') {
-            st.chunkRxOffsets.push(msg.offset);
-            if (st.dropChunksAfter >= 0 && st.chunkRxOffsets.length > st.dropChunksAfter) {
-              if (st.dropChunksAfter === st.chunkRxOffsets.length - 1) {
-                // Inject one transient error cancel to simulate link drop mid-transfer, then pause further chunks.
-                const cancelPayload = {
-                  type: 'transfer-cancel',
-                  transferId: msg.transferId,
-                  attemptId: msg.attemptId,
-                  reason: 'error',
-                };
-                const wrapped = envelope?.message ? { ...envelope, message: cancelPayload } : cancelPayload;
-                const synthetic = new MessageEvent('message', {
-                  data: JSON.stringify(wrapped),
-                });
-                if (typeof onMsgHandler === 'function') onMsgHandler.call(dc, synthetic);
-                for (const fn of rxListeners) fn.call(dc, synthetic);
-              }
-              return false;
+      try {
+        const decoded = decodeControlPayload(ev.data);
+        const msg = decoded?.message;
+        if (msg?.type === 'rom-request') st.romRequests.push(msg.offset);
+        if (msg?.type === 'transfer-chunk') {
+          st.chunkRxOffsets.push(msg.offset);
+          if (st.dropChunksAfter >= 0 && st.chunkRxOffsets.length > st.dropChunksAfter) {
+            if (st.dropChunksAfter === st.chunkRxOffsets.length - 1) {
+              // Inject one transient error cancel to simulate link drop mid-transfer, then pause further chunks.
+              const cancelPayload = {
+                type: 'transfer-cancel',
+                transferId: msg.transferId,
+                attemptId: msg.attemptId,
+                reason: 'error',
+              };
+              const synthetic = new MessageEvent('message', {
+                data: encodeCancelEventData(decoded, cancelPayload),
+              });
+              if (typeof onMsgHandler === 'function') onMsgHandler.call(dc, synthetic);
+              for (const fn of rxListeners) fn.call(dc, synthetic);
             }
+            return false;
           }
-        } catch {
-          // ignore
         }
+      } catch {
+        // ignore
       }
       return true;
     };
@@ -156,10 +230,9 @@ const installControlObserver = (mode) => {
 
   RTCDataChannel.prototype.send = function sendPatched(data) {
     const st = globalThis.__knTransfer;
-    if (isControl(this.label) && typeof data === 'string') {
+    if (isControl(this.label)) {
       try {
-        const envelope = JSON.parse(data);
-        const msg = envelope?.message ?? envelope;
+        const msg = decodeControlPayload(data)?.message;
         if (msg?.type === 'rom-request') st.romRequests.push(msg.offset);
         if (msg?.type === 'transfer-cancel') st.cancelTxReasons.push(msg.reason);
         if (msg?.type === 'transfer-chunk') {
