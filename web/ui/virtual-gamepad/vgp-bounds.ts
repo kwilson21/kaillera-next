@@ -1,7 +1,7 @@
 /**
  * Tight selection-box geometry measurement and non-overlapping screen-boundary clamping for VGP Design Mode.
  */
-import { PLAY_IDS } from '../../play/play-ids.ts';
+import { PLAY_IDS } from '../../site/dom-tokens.ts';
 import type { VgpRect } from './vgp-buttons.ts';
 import { VGP_MAX_OFFSET_PX } from './vgp-layout-codec.ts';
 

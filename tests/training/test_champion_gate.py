@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import json
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -219,15 +220,69 @@ class ChampionGateTests(unittest.TestCase):
             state_p = Path(tmp) / "state.json"
             dec_p = Path(tmp) / "dec.json"
             out_p.write_text('{"sentinel": true}\n', encoding="utf-8")
-            with mock.patch("tools.training.champion_gate.evaluate_champion_vs_challenger", return_value=keep_rep):
+            with (
+                mock.patch("tools.training.train_predictor.qualify_for_publication", return_value=(True, {}, [])),
+                mock.patch("tools.training.champion_gate.evaluate_champion_vs_challenger", return_value=keep_rep),
+            ):
                 rc = train_main(
-                    ["--verify-only", "--output", str(out_p), "--champion", str(DEFAULT_OUTPUT), "--adaptive-state", str(state_p), "--decision-out", str(dec_p)],
+                    ["--output", str(out_p), "--champion", str(DEFAULT_OUTPUT), "--adaptive-state", str(state_p), "--decision-out", str(dec_p)],
                     trainer_fn=lambda *a, **kw: fake_res,
                 )
             self.assertEqual(rc, 0)
             self.assertEqual(json.loads(out_p.read_text(encoding="utf-8")), {"sentinel": True})
             self.assertEqual(json.loads(dec_p.read_text(encoding="utf-8"))["decision"], "KEEP_CHAMPION")
             self.assertEqual(json.loads(state_p.read_text(encoding="utf-8"))["consecutive_rejections"], 1)
+
+    def test_verify_only_never_mutates_adaptive_state(self) -> None:
+        fake_res = {
+            "train_samples": 1000,
+            "real_train_samples": 0,
+            "synth_train_samples": 1000,
+            "real_heldout": {"predictions": 0},
+            "heldout": {"predictions": 1000, "rl_rollbacks": 500, "rl_steps": 1000, "stock_rollbacks": 450, "stock_steps": 900, "neural_rollbacks": 300, "neural_steps": 600, "full_rollbacks": 300, "full_steps": 600},
+            "ramps": {"rl_steps": 600, "stock_rollbacks": 250, "stock_steps": 500, "full_rollbacks": 150, "full_steps": 250},
+            "adversarial": {"rl_steps": 500, "stock_rollbacks": 250, "stock_steps": 500, "neural_rollbacks": 250, "neural_steps": 500, "full_rollbacks": 250, "full_steps": 500},
+            "weights": [0] * NEURAL_WORDS,
+        }
+        initial_state = AdaptiveSweepState(consecutive_rejections=2, seed_offset=34)
+        decisions = [
+            decide_champion_promotion(_make_pairs(rb_imp_pct=0.001, step_imp_pct=0.001), champion_sha256="c", challenger_sha256="n"),
+            decide_champion_promotion(_make_pairs(rb_imp_pct=0.03, step_imp_pct=0.03), champion_sha256="c", challenger_sha256="n"),
+        ]
+        for rep in decisions:
+            with self.subTest(decision=rep.decision), tempfile.TemporaryDirectory() as tmp:
+                out_p = Path(tmp) / "neural_predictor_model.json"
+                state_p = Path(tmp) / "adaptive_state.json"
+                dec_p = Path(tmp) / "dec.json"
+                sentinel_model = '{"sentinel": "unchanged"}\n'
+                out_p.write_text(sentinel_model, encoding="utf-8")
+                save_adaptive_state(state_p, initial_state)
+                initial_state_raw = state_p.read_text(encoding="utf-8")
+                with mock.patch("tools.training.champion_gate.evaluate_champion_vs_challenger", return_value=rep):
+                    rc = train_main(
+                        ["--verify-only", "--output", str(out_p), "--champion", str(DEFAULT_OUTPUT), "--adaptive-state", str(state_p), "--decision-out", str(dec_p)],
+                        trainer_fn=lambda *a, **kw: fake_res,
+                    )
+                self.assertEqual(rc, 0)
+                self.assertEqual(out_p.read_text(encoding="utf-8"), sentinel_model)
+                self.assertEqual(state_p.read_text(encoding="utf-8"), initial_state_raw)
+                self.assertEqual(json.loads(dec_p.read_text(encoding="utf-8"))["decision"], rep.decision)
+
+        # Workflow dataset discovery, secret hygiene, and SHA pinning.
+        wf = (REPO_ROOT / ".github" / "workflows" / "refresh-neural-predictor.yml").read_text(encoding="utf-8")
+        for pat in ("'*.knrec'", "'*.knrec.gz'", "'*.krec'", "'*.krec.gz'"):
+            self.assertIn(pat, wf)
+        self.assertNotIn("PROD_URL", wf)
+        self.assertNotIn("PROD_KEY", wf)
+        uses_refs = re.findall(r"^\s*(?:-\s*)?uses:\s*(\S+)", wf, flags=re.MULTILINE)
+        self.assertGreaterEqual(len(uses_refs), 2)
+        for ref in uses_refs:
+            self.assertRegex(ref, r"^actions/(checkout|setup-python)@[0-9a-f]{40}$")
+
+        # CODEOWNERS must protect nested governance JSON files (e.g. governance/job-health/*.json).
+        codeowners = (REPO_ROOT / ".github" / "CODEOWNERS").read_text(encoding="utf-8").splitlines()
+        self.assertIn("/governance/**/*.json @kwilson21", codeowners)
+        self.assertNotIn("/governance/*.json @kwilson21", codeowners)
 
 
 if __name__ == "__main__":

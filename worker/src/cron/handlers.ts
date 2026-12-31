@@ -1,4 +1,5 @@
 import { z } from '../../../shared/zod-jitless.ts';
+import type { SqlRow, SqlValue } from '../do/do-schema.ts';
 import { deleteMatchArtifactsSafely, type RetentionStorageAdapter } from '../r2/lifecycles.ts';
 
 /**
@@ -146,6 +147,8 @@ export interface R2OrphanSweepDeps {
   readonly markRetrySucceeded: (objectKey: string) => Promise<void>;
   readonly listR2PrefixObjects: (prefix: string) => Promise<readonly R2ObjectSummary[]>;
   readonly listKnownD1Keys: (prefix: string) => Promise<ReadonlySet<string>>;
+  readonly listKnownD1Prefixes?: (prefix: string) => Promise<readonly string[]>;
+  readonly listClaimedMatchObjects?: (matchId: string) => Promise<readonly string[]>;
   readonly retentionStorage: RetentionStorageAdapter;
   readonly feedbackTtlDays?: number;
   readonly pruneExpiredFeedback?: (cutoffSql: string) => Promise<number>;
@@ -166,6 +169,83 @@ export interface R2OrphanSweepResult {
 }
 
 const SWEEP_PREFIXES = ['diagnostics/', 'training/', 'shared/', 'matches/'] as const;
+
+type CronQueryFn = (sql: string, binds?: readonly SqlValue[]) => Promise<readonly SqlRow[]>;
+const str = (v: SqlValue | undefined): string | null => (typeof v === 'string' && v.length > 0 ? v : null);
+const missingTbl = (err: Error | string | number | boolean | null | undefined): boolean =>
+  err instanceof Error && /no such table/i.test(err.message);
+const archivePrefixOf = (mid: string | null, tok: string | null): string | null =>
+  mid && tok && [mid, tok].every((s) => s !== '.' && s !== '..' && !s.includes('..') && !/[/\\\0]/.test(s))
+    ? `matches/${mid}/sessions/${tok}/`
+    : null;
+
+/** Diagnostics krec rows extend to 180d on flag; shared/training expire sooner and must not drop flagged matches. */
+export async function isRetentionHeldOnKrecDelete(matchId: string, nowIso: string, q: CronQueryFn): Promise<boolean> {
+  const rows = await q('SELECT lifecycle FROM krec_artifacts WHERE match_id = ? AND expires_at <= ?', [
+    matchId,
+    nowIso,
+  ]);
+  return rows.length === 0 || rows.some((r) => r['lifecycle'] === 'shared' || r['lifecycle'] === 'training');
+}
+
+export async function queryActiveArchivePrefixes(q: CronQueryFn): Promise<readonly string[]> {
+  try {
+    const rows = await q(
+      'SELECT match_id, archive_token FROM match_retention WHERE archive_token IS NOT NULL AND (evicted_at IS NOT NULL OR archived_at IS NOT NULL)',
+    );
+    return rows.flatMap((r) => {
+      const p = archivePrefixOf(str(r['match_id']), str(r['archive_token']));
+      return p ? [p] : [];
+    });
+  } catch (err) {
+    if (!(err instanceof Error && missingTbl(err))) throw err;
+    return [];
+  }
+}
+
+export async function queryClaimedMatchObjects(
+  matchId: string,
+  nowIso: string,
+  q: CronQueryFn,
+  listPrefix?: (prefix: string) => Promise<readonly R2ObjectSummary[]>,
+): Promise<readonly string[]> {
+  const remSql = 'SELECT COUNT(*) AS cnt FROM krec_artifacts WHERE match_id = ? AND expires_at > ?';
+  if (Number((await q(remSql, [matchId, nowIso]))[0]?.['cnt'] ?? 0) > 0) return [];
+  let archPrefix: string | null = null;
+  try {
+    const row = (await q('SELECT deleting_at, archive_token FROM match_retention WHERE match_id = ?', [matchId]))[0];
+    if (row) {
+      const delAt = str(row['deleting_at']);
+      if (!delAt && (await isRetentionHeldOnKrecDelete(matchId, nowIso, q))) return [];
+      if (delAt) archPrefix = archivePrefixOf(matchId, str(row['archive_token']));
+    }
+  } catch (err) {
+    if (!(err instanceof Error && missingTbl(err))) throw err;
+  }
+  const keys: string[] = [];
+  try {
+    const shots = await q('SELECT blob_key FROM screenshots WHERE match_id = ? AND blob_key IS NOT NULL', [matchId]);
+    for (const s of shots) if (str(s['blob_key'])) keys.push(str(s['blob_key'])!);
+  } catch {
+    // Legacy screenshots table may be absent on v2-only unadopted DBs.
+  }
+  if (archPrefix && listPrefix) for (const obj of await listPrefix(archPrefix)) keys.push(obj.key);
+  return keys;
+}
+
+async function processExpiredMatchBatch(batch: ExpiredMatchBatch, deps: R2OrphanSweepDeps): Promise<void> {
+  const s = deps.retentionStorage;
+  if (!deps.listClaimedMatchObjects) return void (await deleteMatchArtifactsSafely(batch.matchId, batch.objectKeys, s));
+  if (s.claimMatchForDeletion && !(await s.claimMatchForDeletion(batch.matchId))) return;
+  const extra = await deps.listClaimedMatchObjects(batch.matchId);
+  const all = extra.length > 0 ? [...new Set([...batch.objectKeys, ...extra])] : batch.objectKeys;
+  const postClaim: RetentionStorageAdapter = {
+    deleteR2Object: (k) => s.deleteR2Object(k),
+    enqueueRetryDelete: (k, m, r) => s.enqueueRetryDelete(k, m, r),
+    deleteD1MatchRows: (m) => s.deleteD1MatchRows(m),
+  };
+  await deleteMatchArtifactsSafely(batch.matchId, all, postClaim);
+}
 
 async function sweepOgPreviews(
   cleanup: OgPreviewCleanupDeps,
@@ -222,7 +302,7 @@ export async function runR2OrphanSweep(deps: R2OrphanSweepDeps): Promise<R2Orpha
     // 1. Delete expired match artifacts strictly R2-before-D1
     const expired = await deps.listExpiredMatches(nowIso);
     for (const batch of expired) {
-      await deleteMatchArtifactsSafely(batch.matchId, batch.objectKeys, deps.retentionStorage);
+      await processExpiredMatchBatch(batch, deps);
       expiredMatchesProcessed += 1;
     }
 
@@ -245,9 +325,13 @@ export async function runR2OrphanSweep(deps: R2OrphanSweepDeps): Promise<R2Orpha
 
     // 3. Prefix orphan sweep across all 3 KREC lifecycles
     for (const prefix of SWEEP_PREFIXES) {
-      const [objects, knownKeys] = await Promise.all([deps.listR2PrefixObjects(prefix), deps.listKnownD1Keys(prefix)]);
+      const [objects, knownKeys, knownPrefixes] = await Promise.all([
+        deps.listR2PrefixObjects(prefix),
+        deps.listKnownD1Keys(prefix),
+        deps.listKnownD1Prefixes ? deps.listKnownD1Prefixes(prefix) : Promise.resolve([]),
+      ]);
       for (const obj of objects) {
-        if (knownKeys.has(obj.key)) continue;
+        if (knownKeys.has(obj.key) || knownPrefixes.some((p) => obj.key.startsWith(p))) continue;
         if (nowMs - obj.uploadedAtMs < orphanGraceMs) continue;
         try {
           await deps.retentionStorage.deleteR2Object(obj.key);
