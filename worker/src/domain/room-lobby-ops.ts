@@ -10,7 +10,6 @@ import {
   type TrainingConsentStatus,
 } from '../../../shared/protocol/room-schemas.ts';
 import { findKnownRom } from '../../../shared/roms/known-roms.ts';
-import type { RoomDomain } from './room-state.ts';
 import type * as T from './room-types.ts';
 
 export { MAX_SPECTATORS };
@@ -30,7 +29,7 @@ const fail = (code: string, reason: string): T.LobbyOpResult => ({ ok: false, co
 const claimErr = (code: string, reason: string) => ({ ok: false, code, reason, changed: false, seat: null }) as const;
 const releaseErr = (code: string, reason: string) => ({ ok: false, code, reason, changed: false }) as const;
 
-const bump = (room: RoomDomain, nowMs?: number) => {
+const bump = (room: T.RoomLobbyState, nowMs?: number) => {
   if (nowMs !== undefined) room.lastActivityMs = nowMs;
   room.roomVersion += 1;
 };
@@ -74,7 +73,7 @@ export function projectSeatView(s: T.SeatRecord): SeatView {
 }
 
 /** Monotonically versioned view pushed to LobbyDO (D5). */
-export function projectRoomView(room: RoomDomain, spectators: SpectatorView[]): RoomView {
+export function projectRoomView(room: T.RoomLobbyState, spectators: SpectatorView[]): RoomView {
   const view: RoomView = {
     roomId: room.roomId,
     roomVersion: room.roomVersion,
@@ -111,7 +110,7 @@ export function projectRoomView(room: RoomDomain, spectators: SpectatorView[]): 
 }
 
 export function setSeatProfile(
-  room: RoomDomain,
+  room: T.RoomLobbyState,
   pid: string,
   deviceType: DeviceType | undefined,
   inputType: InputType | undefined,
@@ -134,7 +133,7 @@ export function setSeatProfile(
 }
 
 export function setTrainingConsent(
-  room: RoomDomain,
+  room: T.RoomLobbyState,
   pid: string,
   consent: TrainingConsentStatus,
   nowMs: number,
@@ -157,7 +156,7 @@ export function setTrainingConsent(
 }
 
 /** Clear a lobby seat and reassign roomOwnerId/matchHostSlot to the lowest connected seat, or null. */
-export function vacateLobbySeat(room: RoomDomain, slot: number): void {
+export function vacateLobbySeat(room: T.RoomLobbyState, slot: number): void {
   const seat = room.seats[slot]!;
   const expiredPid = seat.pid;
   Object.assign(seat, EMPTY_SEAT);
@@ -171,7 +170,7 @@ export function vacateLobbySeat(room: RoomDomain, slot: number): void {
 }
 
 /** Evict seats whose occupying player was kicked or banned mid-match once returning to the lobby. */
-export function clearModeratedSeats(room: RoomDomain): void {
+export function clearModeratedSeats(room: T.RoomLobbyState): void {
   for (const s of room.seats) {
     if (s.pid !== null && !s.connected && (room.bannedPids.has(s.pid) || room.moderatedInPlayPids.has(s.pid))) {
       vacateLobbySeat(room, s.slot);
@@ -181,7 +180,7 @@ export function clearModeratedSeats(room: RoomDomain): void {
 }
 
 export function setRomReady(
-  room: RoomDomain,
+  room: T.RoomLobbyState,
   pid: string,
   ready: boolean,
   romMeta?: T.RomMetaInput,
@@ -222,7 +221,7 @@ export function setRomReady(
   return OK;
 }
 
-export function setPlayerName(room: RoomDomain, pid: string, cleanName: string, nowMs?: number): T.LobbyOpResult {
+export function setPlayerName(room: T.RoomLobbyState, pid: string, cleanName: string, nowMs?: number): T.LobbyOpResult {
   if (room.state === 'closed') return fail('INVALID_STATE', 'Room is closed');
   const normalized = normalizeName(cleanName);
   if (!normalized) return fail('BAD_MESSAGE', 'Player name cannot be empty');
@@ -242,7 +241,7 @@ export function setPlayerName(room: RoomDomain, pid: string, cleanName: string, 
 }
 
 export function updateRoomSettings(
-  room: RoomDomain,
+  room: T.RoomLobbyState,
   requesterPid: string,
   patch: T.RoomSettingsPatch,
   nowMs?: number,
@@ -266,7 +265,7 @@ export function updateRoomSettings(
 }
 
 export function claimSlot(
-  room: RoomDomain,
+  room: T.RoomLobbyState,
   pid: string,
   cleanName: string | null,
   slot: number,
@@ -321,7 +320,7 @@ function normalizeSpectatorIp(clientIp: string | undefined): string | undefined 
   return clientIp && clientIp !== 'unknown' ? clientIp : undefined;
 }
 
-function isSpectatorIpCapped(room: RoomDomain, pid: string, clientIp: string | undefined): boolean {
+function isSpectatorIpCapped(room: T.RoomLobbyState, pid: string, clientIp: string | undefined): boolean {
   const normalized = normalizeSpectatorIp(clientIp);
   if (!normalized) return false;
   let sameIpCount = 0;
@@ -332,7 +331,7 @@ function isSpectatorIpCapped(room: RoomDomain, pid: string, clientIp: string | u
 }
 
 export function releaseSlot(
-  room: RoomDomain,
+  room: T.RoomLobbyState,
   pid: string,
   connectionId: string,
   nowMs: number,
@@ -359,7 +358,7 @@ export function releaseSlot(
 }
 
 export function joinSpectator(
-  room: RoomDomain,
+  room: T.RoomLobbyState,
   pid: string,
   connectionId: string,
   nowMs: number,
@@ -380,7 +379,7 @@ export function joinSpectator(
 }
 
 export function validateStartAttempt(
-  room: RoomDomain,
+  room: T.RoomLobbyState,
   requesterPid: string,
   mode: GameMode,
   delay: number,
@@ -413,7 +412,7 @@ export function validateStartAttempt(
 }
 
 export function validateReconnectClaims(
-  room: RoomDomain,
+  room: T.RoomLobbyState,
   pid: string,
   seatGeneration: number,
   attemptId: number,

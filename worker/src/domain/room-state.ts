@@ -38,6 +38,7 @@ import type {
   ResultSettlement,
   RomMetaInput,
   RoomDomainOptions,
+  RoomLobbyState,
   RoomSettingsPatch,
   SeatProfileResult,
   SeatRecord,
@@ -56,7 +57,7 @@ const MAX_ENDED_ATTEMPTS = 64;
  * Pure RoomDO Authoritative Domain Model (ADR v3.1 D5, D7, D18).
  * Zero Hono/Cloudflare/DO imports (enforced by boundary:worker-domain-no-cf-or-hono).
  */
-export class RoomDomain {
+export class RoomDomain implements RoomLobbyState {
   readonly roomId: string;
   roomVersion = 1;
   mode: GameMode;

@@ -13,17 +13,18 @@ import {
   publishLiveKitMediaList,
   reassembleLiveKitControlChunk,
   unpublishLiveKitMediaList,
+  type LiveKitDataHandler,
   type LiveKitPublishedEntry,
+  type LiveKitPublishOptions,
+  type LiveKitRoomLike,
   type LiveKitSdkOverride,
   type PendingControlChunkEntry,
 } from './livekit-control-chunks.ts';
 import {
   extractRtcStreamingStats,
   readLiveKitRtcStats,
-  type RtcStatsReportView,
   type SfuConnectionState,
   type SfuDiagnostics,
-  type SfuMediaSenderLike,
   type SfuMediaTrackLike,
   type SfuPublishedTrack,
   type SfuRemoteMediaEvent,
@@ -37,28 +38,7 @@ import { DEFAULT_LOW_WATER_BYTES } from './resumable-transfer.ts';
 export const LIVEKIT_TOPIC_INPUTS = 'inputs';
 export const LIVEKIT_TOPIC_CONTROL = 'control';
 export { LIVEKIT_CONTROL_CHUNK_BYTES };
-
-export interface LiveKitPublishOptions {
-  readonly reliable: boolean;
-  readonly topic: string;
-  readonly destinationIdentities?: readonly string[];
-}
-
-export type LiveKitDataHandler = (payload: Uint8Array, topic: string | undefined, participantIdentity?: string) => void;
-
-export interface LiveKitRoomLike {
-  connect(url: string, token: string): Promise<void>;
-  disconnect(): Promise<void>;
-  publishData(payload: Uint8Array<ArrayBuffer>, options: LiveKitPublishOptions): Promise<void>;
-  onDataReceived(handler: LiveKitDataHandler): () => void;
-  onReconnecting(handler: () => void): () => void;
-  onReconnected(handler: () => void): () => void;
-  onDisconnected(handler: () => void): () => void;
-  publishTrack?(track: SfuMediaTrackLike, opts?: { readonly name?: string }): Promise<SfuMediaSenderLike | null>;
-  unpublishTrack?(track: SfuMediaTrackLike): Promise<void>;
-  onTrackSubscribed?(handler: (track: SfuMediaTrackLike, participantIdentity: string) => void): () => void;
-  getRtcStatsReport?(): Promise<RtcStatsReportView | null>;
-}
+export type { LiveKitDataHandler, LiveKitPublishOptions, LiveKitRoomLike };
 
 export interface LiveKitLoader {
   createRoom(): LiveKitRoomLike;

@@ -1,5 +1,10 @@
 import { createHash } from 'node:crypto';
-import type { IceServerConfig } from './turn.ts';
+
+export interface IceServerConfig {
+  readonly urls: string | readonly string[];
+  readonly username?: string;
+  readonly credential?: string;
+}
 
 export const MAX_FALLBACK_ICE_SERVERS = 8;
 const TURN_ONLY_URL_RE = /^(?:turn|turns):[^\s]+$/i;
