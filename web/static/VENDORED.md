@@ -32,9 +32,13 @@ Last updated: 2026-11-02
 ### `ejs/cores/mupen64plus_next_libretro.{js,wasm}` + `mupen64plus_next-wasm.data`
 - **Version:** built locally by `build/build.sh` — see "Build sources" below for pinned SHAs
 - **Patches applied:** see Stage 2 in `build/build.sh` (deterministic timing, SoftFloat FPU,
-  wake-lock permission handling, rollback exports, RSP audio skip, sync v3, hidden-state fingerprint, and the
+  wake-lock permission handling, rollback exports, RSP audio skip, sync v3, hidden-state fingerprint,
+  CVE-2025-9688 IS Viewer bounds (`build/patches/mupen64plus-is-viewer-bounds.patch`), and the
   `kn_hash_registry` field-hash exports the desync detector requires; on by default,
   `KN_ENABLE_HASH_REGISTRY=0` builds without them)
+- **CVE-2025-9688 rebuild requirement:** shipped `mupen64plus_next_libretro.wasm` and
+  `mupen64plus_next-wasm.data` artifacts must be rebuilt together via `build/build.sh` so both
+  carry `mupen64plus-is-viewer-bounds.patch` (never mix patched and unpatched pairs).
 - **Faster rendering:** available under Advanced in the room lobby, off by default. The GLideN64 patch presents compatible completed buffers earlier.
 - **`ejs/build.json`:** records `{minimumEJSVersion, version}` for the packaged core data file
 

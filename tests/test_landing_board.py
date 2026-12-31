@@ -429,10 +429,10 @@ def test_card_is_1200x630_and_cached_per_frame():
 
 def test_play_page_uses_live_card_only_for_listed_room_with_frame(client, sig):
     room, _ = sig
+    room.listed = True
     _start(room)
     html = client.get("/play.html?room=ROOM1").text
     assert "/static/og/cards/ssb64-play.jpg" in html and "card.jpg" not in html
-    room.listed = True
     _screenshot("host", room, _real_jpeg())
     html = client.get("/play.html?room=ROOM1").text
     assert "/room/ROOM1/card.jpg?t=" in html
@@ -616,6 +616,7 @@ def test_board_frames_cache_briefly_by_url_in_production():
 
 def test_join_page_previews_the_room_and_points_back_at_join(client, sig):
     room, _ = sig
+    room.listed = True
     res = client.get("/join?room=ROOM1")
     html = res.text
     # Same headers as the landing Worker sends: front-page CSP, no COEP.
@@ -624,7 +625,6 @@ def test_join_page_previews_the_room_and_points_back_at_join(client, sig):
     assert 'property="og:url" content="' in html and "/join?room=ROOM1" in html
     assert "/play.html?room=ROOM1" not in html
     _start(room)
-    room.listed = True
     _screenshot("host", room, _real_jpeg())
     assert "/room/ROOM1/card.jpg?t=" in client.get("/join?room=ROOM1").text
     watch = client.get("/join?room=ROOM1&spectate=1").text
