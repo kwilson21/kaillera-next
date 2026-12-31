@@ -21,25 +21,23 @@ jobs:
     timeout-minutes: 20
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           # Setting REFRESH_PR_TOKEN (fine-grained PAT or GitHub App token) lets automated PRs trigger required checks.
           token: ${{ secrets.REFRESH_PR_TOKEN || github.token }}
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: '3.13'
 
       - name: Train, verify, and run Champion-vs-Challenger gate
         id: train
         env:
-          PROD_URL: ${{ secrets.PROD_URL }}
-          PROD_KEY: ${{ secrets.PROD_KEY }}
           DATASET_DIR: ${{ vars.TRAINING_DATASET_DIR }}
         run: |
           DECISION_OUT="$RUNNER_TEMP/champion-decision.json"
-          if [ -n "${DATASET_DIR:-}" ] && [ -d "${DATASET_DIR}" ] && [ -n "$(find "${DATASET_DIR}" \( -name '*.krec' -o -name '*.krec.gz' \) -print -quit)" ]; then
+          if [ -n "${DATASET_DIR:-}" ] && [ -d "${DATASET_DIR}" ] && [ -n "$(find "${DATASET_DIR}" \( -name '*.knrec' -o -name '*.knrec.gz' -o -name '*.krec' -o -name '*.krec.gz' \) -print -quit)" ]; then
             python3 -m tools.training.train_predictor \
               --dataset-dir "${DATASET_DIR}" \
               --champion web/static/neural_predictor_model.json \
@@ -47,7 +45,7 @@ jobs:
               --decision-out "$DECISION_OUT" \
               --output web/static/neural_predictor_model.json
           else
-            echo "No consented .krec dataset directory configured; running v2 native trainer verification-only mode."
+            echo "No consented .knrec/.krec dataset directory configured; running v2 native trainer verification-only mode."
             python3 -m tools.training.train_predictor \
               --verify-only \
               --champion web/static/neural_predictor_model.json \

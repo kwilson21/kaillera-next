@@ -355,7 +355,7 @@ def main(
         if args.decision_out is not None:
             args.decision_out.parent.mkdir(parents=True, exist_ok=True)
             args.decision_out.write_text(json.dumps(report.to_dict(), indent=2) + "\n", encoding="utf-8")
-        if args.adaptive_state is not None and report.decision != "CODE_FAILURE":
+        if not args.verify_only and args.adaptive_state is not None and report.decision != "CODE_FAILURE":
             save_adaptive_state(
                 args.adaptive_state,
                 update_adaptive_state(adaptive_state, report, dataset_matches=real_matches),
