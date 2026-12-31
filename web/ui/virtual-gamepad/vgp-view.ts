@@ -4,7 +4,7 @@
  * Strictly avoids HTML string injection, inline styles, global `window` references, and explicit `any`.
  * Visibility and layout transforms use `hidden`, CSS classes, `data-vgp-*` attributes, and SVG `transform` attributes.
  */
-import { setShown } from '../../play/dom-visibility.ts';
+import { setShown } from '../../site/dom-tokens.ts';
 import {
   buttonIndex,
   computeButtonsAndCStick,
