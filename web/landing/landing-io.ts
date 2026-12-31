@@ -353,6 +353,7 @@ export function wrapBrowserDocument(doc: Document): LandingDocument {
       },
       set autocomplete(v: string | undefined) {
         if (el instanceof HTMLInputElement && v !== undefined) {
+          // SAFETY: LandingEl exposes autocomplete as string; the underlying HTMLInputElement accepts AutoFill tokens (e.g. 'new-password').
           el.autocomplete = v as AutoFill;
         }
       },
