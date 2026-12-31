@@ -155,12 +155,14 @@ export interface SpectatorSdpValidation {
 
 type SdpDirection = 'sendrecv' | 'sendonly' | 'recvonly' | 'inactive';
 
-function hasOnlyReadOnlyMediaSections(sdp: string): boolean {
+function hasAllowedMediaSections(sdp: string, allowApplication: boolean): boolean {
   let sessionDir: SdpDirection = 'sendrecv';
   let inMedia = false;
   let mediaCount = 0;
+  let isApplication = false;
   let mediaDir: SdpDirection | null = null;
   const finishMedia = (): boolean => {
+    if (allowApplication && isApplication) return true;
     const effective = mediaDir ?? sessionDir;
     return effective === 'recvonly' || effective === 'inactive';
   };
@@ -171,6 +173,7 @@ function hasOnlyReadOnlyMediaSections(sdp: string): boolean {
       if (inMedia && !finishMedia()) return false;
       inMedia = true;
       mediaCount += 1;
+      isApplication = /^m=application(?:\s|$)/i.test(line);
       mediaDir = null;
       continue;
     }
@@ -180,7 +183,7 @@ function hasOnlyReadOnlyMediaSections(sdp: string): boolean {
     const dir: SdpDirection =
       rawDir === 'recvonly' || rawDir === 'inactive' || rawDir === 'sendonly' ? rawDir : 'sendrecv';
     if (!inMedia) {
-      if (dir === 'sendonly' || dir === 'sendrecv') return false;
+      if (!allowApplication && (dir === 'sendonly' || dir === 'sendrecv')) return false;
       sessionDir = dir;
     } else {
       if (mediaDir !== null) return false;
@@ -191,8 +194,11 @@ function hasOnlyReadOnlyMediaSections(sdp: string): boolean {
   return mediaCount > 0;
 }
 
-/** Validate spectator `/renegotiate` payload: valid `offer`/`answer` SDP where every `m=` section resolves to `recvonly` or `inactive` (RFC 8866 §6.7). */
-export function validateSpectatorRenegotiateSdp(bodyText: string): SpectatorSdpValidation {
+function validateRenegotiateSdp(
+  bodyText: string,
+  allowApplication: boolean,
+  roleLabel: 'Spectator' | 'Player',
+): SpectatorSdpValidation {
   let parsed: unknown;
   try {
     parsed = JSON.parse(bodyText);
@@ -200,7 +206,7 @@ export function validateSpectatorRenegotiateSdp(bodyText: string): SpectatorSdpV
     return { ok: false, reason: 'Malformed JSON in renegotiate body' };
   }
   if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed) || !('sessionDescription' in parsed)) {
-    return { ok: false, reason: 'Spectator renegotiate requires sessionDescription' };
+    return { ok: false, reason: `${roleLabel} renegotiate requires sessionDescription` };
   }
   const sd = parsed.sessionDescription;
   if (typeof sd !== 'object' || sd === null || Array.isArray(sd)) {
@@ -209,12 +215,22 @@ export function validateSpectatorRenegotiateSdp(bodyText: string): SpectatorSdpV
   const sdType = 'type' in sd ? sd.type : undefined;
   const sdp = 'sdp' in sd ? sd.sdp : undefined;
   if ((sdType !== 'offer' && sdType !== 'answer') || typeof sdp !== 'string' || sdp.trim().length === 0) {
-    return { ok: false, reason: 'Invalid SDP type or body for spectator renegotiate' };
+    return { ok: false, reason: `Invalid SDP type or body for ${roleLabel.toLowerCase()} renegotiate` };
   }
-  if (!hasOnlyReadOnlyMediaSections(sdp)) {
-    return { ok: false, reason: 'Spectators cannot negotiate send-capable or undirected SDP' };
+  if (!hasAllowedMediaSections(sdp, allowApplication)) {
+    return { ok: false, reason: `${roleLabel}s cannot negotiate send-capable or undirected SDP` };
   }
   return { ok: true, reason: null };
+}
+
+/** Validate spectator `/renegotiate` payload: valid `offer`/`answer` SDP where every `m=` section resolves to `recvonly` or `inactive` (RFC 8866 §6.7). */
+export function validateSpectatorRenegotiateSdp(bodyText: string): SpectatorSdpValidation {
+  return validateRenegotiateSdp(bodyText, false, 'Spectator');
+}
+
+/** Validate non-host seated player `/renegotiate` payload: `m=application` allowed; media sections must resolve to `recvonly` or `inactive`. */
+export function validatePlayerRenegotiateSdp(bodyText: string): SpectatorSdpValidation {
+  return validateRenegotiateSdp(bodyText, true, 'Player');
 }
 
 const MAX_MIDS_PER_SESSION = 32;

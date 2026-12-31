@@ -6,12 +6,16 @@ import {
   extractRemoteCfSessionIds,
   extractRemoteTrackChecks,
   parseCfSessionIdFromResponse,
-  validateSpectatorRenegotiateSdp,
 } from '../do/room-sfu-sessions.ts';
+import { validatePlayerRenegotiateSdp, validateSpectatorRenegotiateSdp } from '../do/sfu-payload-checks.ts';
 import { extractCfTrackMids, type SfuCredentialBroker } from '../sfu/provider.ts';
 import type { SfuCredentialLimiter } from '../sfu/turn.ts';
 import type { RoomDirectoryAdapter } from './api-schemas.ts';
+import { readLimitedBytes, type BytesReadResult } from './observability-schemas.ts';
 import { extractBearerToken } from './upload-routes.ts';
+
+export const CF_SFU_PROXY_MAX_BODY_BYTES = 128 * 1024;
+export const CF_SFU_PROXY_READ_DEADLINE_MS = 10_000;
 
 export interface CfSfuProxyContext {
   readonly tokenSigningSecret: string;
@@ -21,18 +25,20 @@ export interface CfSfuProxyContext {
   readonly nowMs: () => number;
   readonly isProd?: boolean;
   readonly trustedClientIpHeader?: string | undefined;
+  readonly readDeadlineMs?: number | undefined;
 }
 
 export function registerCfSfuProxyRoutes(app: Hono, ctx: CfSfuProxyContext): void {
   const { rooms, sfuBroker, sfuCredentialLimiter, nowMs, tokenSigningSecret } = ctx;
   const isProd = Boolean(ctx.isProd);
+  const readDeadlineMs = ctx.readDeadlineMs ?? CF_SFU_PROXY_READ_DEADLINE_MS;
 
   const handleCfSfuProxy = async (
     method: 'POST' | 'PUT',
     subpath: string,
     authHeader: string | undefined,
     ip: string,
-    readBody: () => Promise<string>,
+    readBody: () => Promise<BytesReadResult>,
   ): Promise<Response> => {
     if (!sfuCredentialLimiter.allowSfuProxy(ip, nowMs())) {
       return Response.json({ error: 'SFU proxy rate-limited' }, { status: 429 });
@@ -87,8 +93,16 @@ export function registerCfSfuProxyRoutes(app: Hono, ctx: CfSfuProxyContext): voi
           : 'Forbidden Cloudflare Realtime proxy path';
       return Response.json({ error: reason }, { status: 403 });
     }
+    const isHost = !isSpectator && member.role === 'host';
     const sessionId = extractCfSessionId(subpath);
-    const bodyText = await readBody();
+    const read = await readBody();
+    if (read.kind === 'timeout') {
+      return Response.json({ error: 'SFU proxy body read timed out' }, { status: 408 });
+    }
+    if (read.kind === 'too-large') {
+      return Response.json({ error: 'SFU proxy payload exceeds 128 KiB limit' }, { status: 413 });
+    }
+    const bodyText = new TextDecoder().decode(read.bytes);
     const trimmedBody = bodyText.trim();
     if (isSpectator && isNewSession && trimmedBody.length > 0 && trimmedBody !== '{}') {
       return Response.json({ error: 'Spectators cannot submit an SDP offer on session creation' }, { status: 403 });
@@ -105,20 +119,19 @@ export function registerCfSfuProxyRoutes(app: Hono, ctx: CfSfuProxyContext): voi
       if (!trackCheck.ok) {
         return Response.json({ error: trackCheck.reason ?? 'Forbidden SFU remote session' }, { status: 403 });
       }
-      if (isSpectator) {
-        if (
-          trackCheck.hasSessionDescription ||
-          trackCheck.hasPublishTrack ||
-          trackCheck.remoteSessionIds.length === 0
-        ) {
-          return Response.json({ error: 'Spectators cannot publish SFU tracks' }, { status: 403 });
-        }
+      if (
+        !isHost &&
+        (trackCheck.hasSessionDescription || trackCheck.hasPublishTrack || trackCheck.remoteSessionIds.length === 0)
+      ) {
+        const msg = isSpectator ? 'Spectators cannot publish SFU tracks' : 'Only the host can publish SFU tracks';
+        return Response.json({ error: msg }, { status: 403 });
       }
       if (trackCheck.remoteSessionIds.length > 0) remoteSessionIds = trackCheck.remoteSessionIds;
-    } else if (isSpectator && cleanSubpath.endsWith('/renegotiate')) {
-      const sdpCheck = validateSpectatorRenegotiateSdp(bodyText);
+    } else if (!isHost && cleanSubpath.endsWith('/renegotiate')) {
+      const sdpCheck = isSpectator ? validateSpectatorRenegotiateSdp(bodyText) : validatePlayerRenegotiateSdp(bodyText);
       if (!sdpCheck.ok) {
-        return Response.json({ error: sdpCheck.reason ?? 'Forbidden spectator renegotiate SDP' }, { status: 403 });
+        const fallback = isSpectator ? 'Forbidden spectator renegotiate SDP' : 'Forbidden player renegotiate SDP';
+        return Response.json({ error: sdpCheck.reason ?? fallback }, { status: 403 });
       }
     }
     const ownerSlot = isSpectator ? -1 : member.slot;
@@ -179,7 +192,7 @@ export function registerCfSfuProxyRoutes(app: Hono, ctx: CfSfuProxyContext): voi
       c.req.param('subpath'),
       c.req.header('authorization'),
       extractClientIp(c.req.raw.headers, isProd, ctx.trustedClientIpHeader),
-      () => c.req.text(),
+      () => readLimitedBytes(c.req.raw, CF_SFU_PROXY_MAX_BODY_BYTES, readDeadlineMs),
     ),
   );
   app.put('/api/v2/sfu/cf/:subpath{.+}', (c) =>
@@ -188,7 +201,7 @@ export function registerCfSfuProxyRoutes(app: Hono, ctx: CfSfuProxyContext): voi
       c.req.param('subpath'),
       c.req.header('authorization'),
       extractClientIp(c.req.raw.headers, isProd, ctx.trustedClientIpHeader),
-      () => c.req.text(),
+      () => readLimitedBytes(c.req.raw, CF_SFU_PROXY_MAX_BODY_BYTES, readDeadlineMs),
     ),
   );
 }
