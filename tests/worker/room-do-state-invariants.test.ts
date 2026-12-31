@@ -4,6 +4,7 @@ import { describe, it } from 'node:test';
 import { WIRE_VERSION } from '../../shared/constants.ts';
 import type { ClientWsMessage, TrainingConsentStatus } from '../../shared/protocol/room-schemas.ts';
 import { VANILLA_SSB64_SHA256 as SSB } from '../../shared/roms/known-roms.ts';
+import { issueSpectatorSfuToken } from '../../worker/src/auth/tokens.ts';
 import type { PortableSqlStorage, SqlValue } from '../../worker/src/do/do-schema.ts';
 import { loadPersistedRoomState } from '../../worker/src/do/room-do-persistence.ts';
 import { RoomDOController } from '../../worker/src/do/room-do.ts';
@@ -96,5 +97,50 @@ describe('RoomDO state invariants (BUG-006, BUG-007)', () => {
         eq([res.ok, r.getDomain()?.seats[sl]?.trainingConsent, r.getAttachment('c1')?.trainingConsent], [true, c, c]);
       }
     }
+  });
+
+  it('requires valid matching spectatorToken to rejoin an active spectator PID (SEC-006)', async () => {
+    const r = mk(mkSql());
+    await r.allocateRoom({ ...BASE, roomId: 'SPEC1', roomName: 'Spec' });
+    const specJoin = (pid: string, name: string, tok?: string): ClientWsMessage => {
+      const m = j(pid, name, 'spectator');
+      return m.type === 'join' && tok !== undefined ? { ...m, spectatorToken: tok } : m;
+    };
+    const first = await r.handleWsMessage('cs1', specJoin('sp1', 'Watcher'), T0);
+    assert.equal(first.ok, true);
+    const validTok = typeof first.reply.spectatorToken === 'string' ? first.reply.spectatorToken : '';
+    assert.ok(validTok);
+    const other = await r.handleWsMessage('cs2', specJoin('sp2', 'Other'), T0 + 1);
+    const otherPidTok = typeof other.reply.spectatorToken === 'string' ? other.reply.spectatorToken : '';
+    assert.ok(otherPidTok);
+
+    const wrongRoomTok = await issueSpectatorSfuToken(
+      { kind: 'spectator-sfu', roomId: 'OTHER', pid: 'sp1', attemptId: 0, exp: Math.floor(T0 / 1000) + 3600 },
+      SEC,
+    );
+    const expiredTok = await issueSpectatorSfuToken(
+      { kind: 'spectator-sfu', roomId: 'SPEC1', pid: 'sp1', attemptId: 0, exp: Math.floor(T0 / 1000) - 10 },
+      SEC,
+    );
+
+    const missing = await r.handleWsMessage('cx0', specJoin('sp1', 'Spoof'), T0 + 2);
+    eq([missing.ok, missing.reply.code], [false, 'spectator_token_required']);
+    for (const [cid, badTok] of [
+      ['cx1', 'not-a-valid-token'],
+      ['cx2', otherPidTok],
+      ['cx3', wrongRoomTok],
+      ['cx4', expiredTok],
+    ] as const) {
+      const bad = await r.handleWsMessage(cid, specJoin('sp1', 'Spoof', badTok), T0 + 3);
+      eq([bad.ok, bad.reply.code], [false, 'INVALID_SPECTATOR_TOKEN']);
+    }
+    const specAfterReject = r.getDomain()?.spectators.get('sp1');
+    eq([specAfterReject?.connectionId, specAfterReject?.name], ['cs1', 'Watcher']);
+
+    const rejoined = await r.handleWsMessage('cs1b', specJoin('sp1', 'Watcher2', validTok), T0 + 4);
+    assert.equal(rejoined.ok, true);
+    assert.equal(typeof rejoined.reply.spectatorToken, 'string');
+    const specAfterRejoin = r.getDomain()?.spectators.get('sp1');
+    eq([specAfterRejoin?.connectionId, specAfterRejoin?.name], ['cs1b', 'Watcher2']);
   });
 });

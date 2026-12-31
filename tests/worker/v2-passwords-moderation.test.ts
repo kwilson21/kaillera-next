@@ -339,8 +339,20 @@ test('Greptile regressions: concurrent password ordering and multi-socket specta
   assert.equal(newPwJoin.ok, true);
 
   // Multi-socket spectator ban revokes ALL sockets & blocks hibernate attachment restoration
-  await ctrl.handleWsMessage('c-sp-1', joinMsg('sp9', 'Spy', 'spectator', { password: 'new-pw' }), 3050);
-  await ctrl.handleWsMessage('c-sp-2', joinMsg('sp9', 'Spy', 'spectator', { password: 'new-pw' }), 3051);
+  const sp1Join = await ctrl.handleWsMessage(
+    'c-sp-1',
+    joinMsg('sp9', 'Spy', 'spectator', { password: 'new-pw' }),
+    3050,
+  );
+  assert.equal(sp1Join.ok, true);
+  const spToken = typeof sp1Join.reply.spectatorToken === 'string' ? sp1Join.reply.spectatorToken : undefined;
+  assert.ok(spToken);
+  const sp2Join = await ctrl.handleWsMessage(
+    'c-sp-2',
+    joinMsg('sp9', 'Spy', 'spectator', { password: 'new-pw', spectatorToken: spToken }),
+    3051,
+  );
+  assert.equal(sp2Join.ok, true);
   const banRes = await ctrl.handleWsMessage('c-host', { type: 'ban', targetPid: 'sp9' }, 3060);
   assert.equal(banRes.ok, true);
   const closedIds = (banRes.closeConnections ?? []).map((c) => c.connectionId).sort();

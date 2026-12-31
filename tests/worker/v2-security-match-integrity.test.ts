@@ -914,8 +914,9 @@ describe('V2 Security, Password, ROM Integrity, and Rate-Limiting Guards', () =>
     assert.equal(joinedCount, 1);
     assert.ok(client.getReconnectToken());
 
-    // Spectator reconnects after 1012 without reconnectToken and still carries password
+    // Spectator reconnects after 1012 carrying its issued spectatorToken and password
     const specSockets: MinimalWebSocket[] = [];
+    const specSentJoins: Array<ReturnType<typeof ClientWsMessageSchema.parse>> = [];
     let specJoins = 0;
     const specClient = new RoomWsClient({
       url: 'wss://play.example.test/api/v2/rooms/BROWSE/ws',
@@ -934,6 +935,7 @@ describe('V2 Security, Password, ROM Integrity, and Rate-Limiting Guards', () =>
           onclose: null,
           onerror: null,
           send: (raw: string) => {
+            specSentJoins.push(ClientWsMessageSchema.parse(JSON.parse(raw)));
             pending.push(
               roomCtrl.handleWsMessage(`spec-conn-${idx}`, raw, clock.ms).then((out) => {
                 sock.onmessage?.({ data: JSON.stringify(out.reply) });
@@ -953,11 +955,16 @@ describe('V2 Security, Password, ROM Integrity, and Rate-Limiting Guards', () =>
     specSockets[0]!.onopen?.();
     await Promise.all(pending.splice(0));
     assert.equal(specJoins, 1);
-    assert.ok(specClient.getSpectatorToken());
+    const firstSpecToken = specClient.getSpectatorToken();
+    assert.ok(firstSpecToken);
     specSockets[0]!.onclose?.({ code: 1012, reason: 'restart' });
     specSockets[1]!.onopen?.();
     await Promise.all(pending.splice(0));
     assert.equal(specJoins, 2);
+    const rejoinMsg = specSentJoins[1];
+    assert.equal(rejoinMsg?.type, 'join');
+    assert.equal(rejoinMsg.spectatorToken, firstSpecToken);
+    assert.equal(rejoinMsg.password, 'pw-secret-99');
 
     client.close();
     specClient.close();

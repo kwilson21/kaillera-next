@@ -81,6 +81,7 @@ export class RoomWsClient {
         name: this.currentName,
         role: this.currentRole,
         reconnectToken: this.reconnectToken,
+        spectatorToken: this.spectatorToken,
         password: this.password,
         deviceType: this.opts.deviceType,
         inputType: this.currentInputType,
