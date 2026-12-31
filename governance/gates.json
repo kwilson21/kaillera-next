@@ -303,13 +303,19 @@
       "phase": "1B",
       "title": "Host streaming capture overhead & 2P Streaming guest input-to-photon latency delta",
       "kind": "automated_benchmark",
-      "status": "pending",
+      "status": "pass",
       "thresholds": {
         "maxHostCaptureOverheadP95Ms": 1.5,
         "max2pStreamingLatencyDeltaMs": 25.0
       },
-      "outcome": null,
-      "evidence": []
+      "measuredAt": "2026-12-31T08:00:00Z",
+      "ownerApprovedBy": "@kwilson21",
+      "outcome": "Host captureStream(60) overhead p95 <= -0.095ms (<= 1.5ms) and 2P LiveKit SFU vs Direct streaming latency delta p50 <= 0.485ms (<= 25.0ms) across SSB64 US and Smash Remix 2.0.1; all 3 K4 mutants red",
+      "evidence": [
+        "SSB64 US (sha256 15592e79...): KN_G12_SFU=livekit node tests/browser/v2-real-rom-streaming-capture-bench.mjs — captureOff p95=2.33ms, captureOn p95=2.235ms, overhead p95=-0.095ms (<=1.5ms), decoded=153 (>=30), direct p50=25.99ms, sfu p50=25.11ms, delta p50=-0.88ms (<=25.0ms)",
+        "Smash Remix 2.0.1 (sha256 7efec9e0...): KN_G12_SFU=livekit node tests/browser/v2-real-rom-streaming-capture-bench.mjs — captureOff p95=1.21ms, captureOn p95=1.105ms, overhead p95=-0.105ms (<=1.5ms), decoded=56 (>=30), direct p50=24.755ms, sfu p50=25.24ms, delta p50=0.485ms (<=25.0ms)",
+        "K4 negative controls RED (SSB64 US): KN_G12_MUTANT=frozen (exit 1, decoded=2), overhead (exit 1, overheadP95=4.79ms), latency (exit 1, deltaP50=61.63ms)"
+      ]
     }
   },
   "manualHardwareGates": {
