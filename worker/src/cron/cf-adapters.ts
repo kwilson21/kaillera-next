@@ -77,6 +77,7 @@ const R2_LIST_PAGE_SIZE = 1000;
 const PublishedVersionSchema = z.object({ modelVersion: z.string().min(1) });
 
 const ALLOWED_KREC_PREFIXES = ['matches/', 'diagnostics/', 'training/', 'shared/'] as const;
+const OG_EXP_WHERE = "room_id = ? AND datetime(updated_at) <= datetime(?, 'unixepoch')";
 
 function isSafeOgPreviewKey(key: string): boolean {
   return key.startsWith(OG_PREVIEW_PREFIX) && !key.includes('..') && !key.includes('\\') && !key.includes('\0');
@@ -165,9 +166,22 @@ export function createCloudflareCronDeps(env: CloudflareCronEnvLike, scheduledTi
               }
               return out;
             },
-            deleteD1Row: async (roomId: string): Promise<void> => {
+            isRowExpired: async (roomId, cutoffMs) => {
+              if (!db) return false;
+              const res = await db
+                .prepare(`SELECT 1 FROM og_previews WHERE ${OG_EXP_WHERE}`)
+                .bind(roomId, Math.floor(cutoffMs / 1000))
+                .all();
+              return res.results.length > 0;
+            },
+            deleteD1Row: async (roomId, cutoffMs) => {
               if (!db) return;
-              await db.prepare('DELETE FROM og_previews WHERE room_id = ?').bind(roomId).run();
+              const where = cutoffMs === undefined ? 'room_id = ?' : OG_EXP_WHERE;
+              const binds = cutoffMs === undefined ? [roomId] : [roomId, Math.floor(cutoffMs / 1000)];
+              await db
+                .prepare(`DELETE FROM og_previews WHERE ${where}`)
+                .bind(...binds)
+                .run();
             },
             listKnownD1Keys: async (): Promise<ReadonlySet<string>> => {
               if (!db) return new Set();

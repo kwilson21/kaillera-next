@@ -54,10 +54,13 @@ async function consumeOgQuotaBucket(
          VALUES (?, ?, 1)
          ON CONFLICT(bucket_key) DO UPDATE SET
            hit_count = CASE
-             WHEN og_preview_rate_limits.window_id = excluded.window_id THEN og_preview_rate_limits.hit_count + 1
-             ELSE 1
+             WHEN excluded.window_id > og_preview_rate_limits.window_id THEN 1
+             ELSE og_preview_rate_limits.hit_count + 1
            END,
-           window_id = excluded.window_id
+           window_id = CASE
+             WHEN excluded.window_id >= og_preview_rate_limits.window_id THEN excluded.window_id
+             ELSE og_preview_rate_limits.window_id
+           END
          RETURNING hit_count`,
       )
       .bind(bucketKey, windowId)
@@ -237,10 +240,6 @@ export function registerOgPreviewRoutes(app: Hono, deps: OgPreviewRouteDeps, now
     }
 
     const objectKey = `og-previews/${roomId}.jpg`;
-    await deps.ogPreviewsBucket.put(objectKey, read.bytes, {
-      httpMetadata: { contentType: 'image/jpeg' },
-    });
-
     if (deps.db) {
       const updatedAt = new Date(now).toISOString();
       await deps.db
@@ -252,11 +251,16 @@ export function registerOgPreviewRoutes(app: Hono, deps: OgPreviewRouteDeps, now
              listed = excluded.listed,
              has_password = excluded.has_password,
              capture_allowed = excluded.capture_allowed,
-             updated_at = excluded.updated_at`,
+             updated_at = excluded.updated_at
+           WHERE datetime(excluded.updated_at) >= datetime(og_previews.updated_at)`,
         )
         .bind(roomId, objectKey, updatedAt)
         .run();
     }
+
+    await deps.ogPreviewsBucket.put(objectKey, read.bytes, {
+      httpMetadata: { contentType: 'image/jpeg' },
+    });
 
     await deps.lobby?.noteRoomFrame?.(roomId, now);
     return c.json({ ok: true, objectKey }, 200);

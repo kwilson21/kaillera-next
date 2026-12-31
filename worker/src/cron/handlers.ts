@@ -130,7 +130,8 @@ export interface ExpiredOgPreviewRow {
 export interface OgPreviewCleanupDeps {
   readonly ttlMs?: number;
   readonly listExpiredRows: (cutoffMs: number) => Promise<readonly ExpiredOgPreviewRow[]>;
-  readonly deleteD1Row: (roomId: string) => Promise<void>;
+  readonly isRowExpired?: (roomId: string, cutoffMs: number) => Promise<boolean>;
+  readonly deleteD1Row: (roomId: string, cutoffMs?: number) => Promise<void>;
   readonly listKnownD1Keys: () => Promise<ReadonlySet<string>>;
   readonly listR2Objects: (prefix: string) => Promise<readonly R2ObjectSummary[]>;
   readonly deleteR2Object: (key: string) => Promise<void>;
@@ -259,8 +260,9 @@ async function sweepOgPreviews(
   const expired = await cleanup.listExpiredRows(cutoffMs);
   for (const row of expired) {
     try {
+      if (cleanup.isRowExpired && !(await cleanup.isRowExpired(row.roomId, cutoffMs))) continue;
       await cleanup.deleteR2Object(row.objectKey);
-      await cleanup.deleteD1Row(row.roomId);
+      await cleanup.deleteD1Row(row.roomId, cutoffMs);
       deleted += 1;
     } catch {
       failed += 1;

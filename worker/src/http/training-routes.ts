@@ -176,10 +176,13 @@ async function incrementD1Bucket(
        VALUES (?, ?, 1)
        ON CONFLICT(ip_hash) DO UPDATE SET
          hit_count = CASE
-           WHEN training_rate_limits.window_id = excluded.window_id THEN training_rate_limits.hit_count + 1
-           ELSE 1
+           WHEN excluded.window_id > training_rate_limits.window_id THEN 1
+           ELSE training_rate_limits.hit_count + 1
          END,
-         window_id = excluded.window_id
+         window_id = CASE
+           WHEN excluded.window_id >= training_rate_limits.window_id THEN excluded.window_id
+           ELSE training_rate_limits.window_id
+         END
        RETURNING hit_count`,
     )
     .bind(bucketKey, windowId)
