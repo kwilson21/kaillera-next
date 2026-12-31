@@ -9,6 +9,8 @@ import {
   type N64Input,
 } from '../../shared/protocol/wire-codec.ts';
 import { ConfirmedTracker } from '../../web/netcode/confirmed-tracker.ts';
+import { LocalFakeNetwork } from '../../web/netcode/local-fake-transport.ts';
+import { RollbackSession } from '../../web/netcode/rollback-session.ts';
 import {
   MAX_FUTURE_REMOTE_WINDOW,
   nackMaskToRange,
@@ -355,4 +357,34 @@ test('SymmetricGgpoTracker + codec harden against spoofed ackFrame, out-of-windo
   assert.equal(dedup.shouldReplyNack(1, 11, 13, 1010), false);
   assert.equal(dedup.shouldReplyNack(1, 12, 14, 1095), true);
   driver.stop();
+});
+
+test('RollbackSession.tick transitions throttled-hard to stalled-timeout after edgeStallDeadlineMs (I1)', () => {
+  const net = new LocalFakeNetwork(3, { baseLatencyFrames: 1, jitterFrames: 0, lossRate: 0 });
+  let frame = 0;
+  const core = {
+    coreBuildId: 'test-core',
+    getFrame: () => frame,
+    stepFrame: () => void (frame += 1),
+    saveSnapshot: () => ({ frame, bytes: new Uint8Array([frame & 0xff]), rdramHash: frame, cpuHash: frame }),
+    loadSnapshot: (_bytes: Uint8Array, f: number) => void (frame = f),
+    getConfirmedHashes: () => ({ rdramHash: frame, cpuHash: frame }),
+  };
+  const session = new RollbackSession(core, net.createPeer(0), {
+    attemptId: 1,
+    localSlot: 0,
+    activeSlots: [0, 1],
+    delay: 2,
+    edgeStallDeadlineMs: 1000,
+  });
+  try {
+    // Advance until silent remote hits GGPO hard-throttle (delay+2 = 4) well before MAX_VISIBLE_RB (7).
+    const actions: string[] = [];
+    for (let i = 0; i < 6; i += 1) actions.push(session.tick(NEUTRAL_INPUT, 100 + i * 16));
+    assert.equal(actions.at(-1), 'throttled-hard');
+    assert.equal(session.tick(NEUTRAL_INPUT, 1179), 'throttled-hard');
+    assert.equal(session.tick(NEUTRAL_INPUT, 1180), 'stalled-timeout');
+  } finally {
+    session.destroy();
+  }
 });
