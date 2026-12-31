@@ -1,7 +1,11 @@
+import type { ControlMessage } from '../../shared/protocol/control-schemas.ts';
 import type { RoomView } from '../../shared/protocol/room-schemas.ts';
 import type { NativePause } from '../../shared/roms/native-pause.ts';
 import type { GameplayQualitySummary } from '../netcode/gameplay-quality.ts';
+import type { EngineBootInfo } from './engine-session.ts';
 import type { MatchRecoveryPhase } from './notices-model.ts';
+import type { PlaySessionController } from './session-controller.ts';
+import type { SealFrontierDeps } from './seal-sync.ts';
 import type { PrimaryScreen, ShellDialog, ShellEvent, ShellMode, ShellOverlay } from './shell-machine.ts';
 
 /** Ordered dispatch phases for RoomView fan-out across play-room subsystems. */
@@ -219,6 +223,88 @@ export function handleSfuError(
   streaming?.handleTransportState('disconnected');
   onSfuError(message);
 }
+
+type Sync = { syncRoomView(v: RoomView): void } | null | undefined;
+type Stat = { syncStats(s: PlayRoomHubStats): void } | null | undefined;
+type Ctrl = PlaySessionController;
+type Rom = { onRoomView(v: RoomView): void };
+type NB = { playTp: Sync; save: Sync; coord: { syncRoomView(v: RoomView, p: string): void }; rom: Rom };
+type Grd = { clearWsReconnectTimer(): void; syncOwnerGrace(x: RoomView): void };
+type Pad = { vgpRuntime: { syncSpectator(s: boolean): void }; sync(): void } | null | undefined;
+type S6 = { syncRoomMeta(x: RoomView): void } | null | undefined;
+type Tp = { syncRemotePeers(p: NonNullable<RoomView['sfuPeers']>): Promise<void> | void };
+type Save = { getLastSnapshotFrame(): number | null; clearSavedMatch(): void; onStats(f: number): void };
+type Emu = { queryFrontier(s: number, a: number): Promise<number | null>; applyRoomView(x: RoomView): void } | null;
+type Obs = { syncRoomView(x: RoomView): void; onEndMatch(): void };
+type Fb = { readonly getHighestContiguousFrame?: SealFrontierDeps['getFallbackFrontier'] };
+type Hints = { readonly deviceType?: string | undefined; inputType?: string };
+type Ws = { sendInputType(t: 'gamepad' | 'keyboard'): void };
+type Chr = { noteLocalEndMatch(): void } | null | undefined;
+type Req = SealFrontierDeps['req'];
+type SealFn = (d: SealFrontierDeps) => Promise<number>;
+
+export const formatRunningLabel = (info: EngineBootInfo | null, bits: (m: number) => number): string => {
+  if (!info) return 'Running';
+  const p = bits(info.activeSlotMask);
+  return `Running ${info.rom.name} (${p === 1 ? 'Solo 0f' : `${p}P ${info.mode === 'lockstep' ? 'Classic' : 'Rollback'} ${info.delayFrames}f`})`;
+};
+export const applyNativePauseControl = (
+  m: ControlMessage,
+  f: number,
+  c: Ctrl,
+  set: (p: NativePause | null) => void,
+): void => {
+  const v = m.type === 'native-pause' ? c.getLatestView() : null;
+  if (m.type !== 'native-pause' || !v || v.state !== 'playing' || v.mode !== 'streaming') return;
+  if (m.attemptId === v.attemptId && f === v.matchHostSlot && c.getLocalSlot() !== v.matchHostSlot) set(m.pause);
+};
+export const sealFrontier = (req: Req, res: SealFn, emu: Emu, fb: Fb, sv: Save, c: Ctrl | null): void => {
+  void res({
+    req,
+    queryLiveFrontier: emu ? (s, a) => emu.queryFrontier(s, a) : null,
+    getFallbackFrontier: fb.getHighestContiguousFrame,
+    getSnapshotFrame: () => sv.getLastSnapshotFrame(),
+    reportSeal: (a, d, f) => c?.reportDepartedSlotSeal(a, d, f),
+  });
+};
+export const syncPlayState = (v: RoomView, g: Grd, vm: { applyRoomView(x: RoomView): void } | null, obs: Obs): void => {
+  g.clearWsReconnectTimer();
+  g.syncOwnerGrace(v);
+  vm?.applyRoomView(v);
+  obs.syncRoomView(v);
+};
+export const syncPlayNet = (v: RoomView, pid: string, b: NB, emu: Emu, st: Sync): void => {
+  syncRoomViewAll(v, b.playTp, b.save);
+  b.coord.syncRoomView(v, pid);
+  b.rom.onRoomView(v);
+  emu?.applyRoomView(v);
+  st?.syncRoomView(v);
+};
+export const syncPlayUiMeta = (pad: Pad, spec: boolean, s6: S6, v: RoomView): void => {
+  pad?.vgpRuntime.syncSpectator(spec);
+  pad?.sync();
+  s6?.syncRoomMeta(v);
+};
+export const applyPlaySideEffects = (v: RoomView, ensure: (x: RoomView) => void, ice: Sync, tp: Tp): void => {
+  ensure(v);
+  ice?.syncRoomView(v);
+  if (v.sfuPeers) void tp.syncRemotePeers(v.sfuPeers);
+};
+export const reportDesktopInputType = (h: Hints, pad: boolean, ws: Ws): void => {
+  if (h.deviceType === 'desktop') ws.sendInputType((h.inputType = pad ? 'gamepad' : 'keyboard'));
+};
+export const endPlayMatch = (obs: Obs, chr: Chr, sv: Save, end: () => void): void => {
+  obs.onEndMatch();
+  chr?.noteLocalEndMatch();
+  sv.clearSavedMatch();
+  end();
+};
+export const applyPlayStats = (s: PlayRoomHubStats, setF: (n: number) => void, s6: Stat, s7: Stat, sv: Save): void => {
+  setF(s.frame);
+  s6?.syncStats(s);
+  s7?.syncStats(s);
+  sv.onStats(s.frame);
+};
 
 /** Merges direct `ShellBinderOptions` callbacks with an optional `PlayRoomShellHub`, preserving `undefined`. */
 export const resolveShellHub = (
