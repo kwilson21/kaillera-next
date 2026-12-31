@@ -5,6 +5,7 @@ import type { FeedbackSubmission, SiteRouteDeps } from './site-routes.ts';
 const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
 const FEEDBACK_RETENTION_MS = 180 * 86_400_000;
 const STATS_SINCE_KEY = 'matches_since_ms';
+const MAX_FLAG_REASON_CAS_ATTEMPTS = 8;
 
 type FlagReasonValue =
   | string
@@ -155,20 +156,25 @@ export function createD1FeedbackSink(db: D1DatabaseLike): NonNullable<SiteRouteD
     }
 
     try {
-      const existing = await db
-        .prepare('SELECT flag_reasons, deleting_at FROM match_retention WHERE match_id = ?')
-        .bind(targetMatchId)
-        .all();
-      const row = existing.results[0];
-      if (row && (row['deleting_at'] === null || row['deleting_at'] === undefined || row['deleting_at'] === '')) {
+      const lastTouchedAt = formatSqliteUtcDatetime(submission.receivedAtMs);
+      for (let attempt = 0; attempt < MAX_FLAG_REASON_CAS_ATTEMPTS; attempt += 1) {
+        const existing = await db
+          .prepare('SELECT flag_reasons, deleting_at FROM match_retention WHERE match_id = ?')
+          .bind(targetMatchId)
+          .all();
+        const row = existing.results[0];
+        if (!row || (row['deleting_at'] !== null && row['deleting_at'] !== undefined && row['deleting_at'] !== '')) {
+          break;
+        }
+        const expectedRaw = typeof row['flag_reasons'] === 'string' ? row['flag_reasons'] : '';
         const mergedReasons = mergeFeedbackFlagReason(row['flag_reasons'], submission.id);
-        const lastTouchedAt = formatSqliteUtcDatetime(submission.receivedAtMs);
-        await db
+        const updated = await db
           .prepare(
-            "UPDATE match_retention SET tier = 'flagged', flag_reasons = ?, last_touched_at = ? WHERE match_id = ? AND deleting_at IS NULL",
+            "UPDATE match_retention SET tier = 'flagged', flag_reasons = ?, last_touched_at = ? WHERE match_id = ? AND deleting_at IS NULL AND COALESCE(flag_reasons, '') = ? RETURNING match_id",
           )
-          .bind(JSON.stringify(mergedReasons), lastTouchedAt, targetMatchId)
-          .run();
+          .bind(JSON.stringify(mergedReasons), lastTouchedAt, targetMatchId, expectedRaw)
+          .all();
+        if (updated.results.length > 0) break;
       }
     } catch {
       // Best-effort flagging: match_retention may not exist in isolated D1 databases.
