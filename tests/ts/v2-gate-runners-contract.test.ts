@@ -42,7 +42,14 @@ interface GateServer {
 interface GateLib {
   readonly startGateServer: (
     routes: Record<string, { type: string; body: string }>,
-    opts?: { isolation?: boolean },
+    opts?: {
+      isolation?: boolean;
+      onUnhandled?: (
+        req: IncomingMessage,
+        res: import('node:http').ServerResponse,
+        url: string,
+      ) => Promise<void> | void;
+    },
   ) => Promise<GateServer>;
   readonly JS_TYPE: string;
   readonly HTML_TYPE: string;
@@ -454,4 +461,78 @@ test('anti-duplication (static, weak by design): migrated runners use the shared
     assert.doesNotMatch(src, /^const pct = /m, `${page} must not redeclare pct`);
     assert.doesNotMatch(src, /^function withTimeout/m, `${page} must not redeclare withTimeout`);
   }
+  const g6Runner = readFileSync(join(BROWSER_DIR, 'v2-sfu-datachannel-bench.mjs'), 'utf8');
+  assert.match(g6Runner, /'cloudflare-realtime'/);
+  assert.match(g6Runner, /CfRealtimeAdapter/);
+  assert.match(g6Runner, /proxyCloudflareRealtime/);
+  const g6Page = readFileSync(join(BROWSER_DIR, 'v2-sfu-datachannel-bench-page.mjs'), 'utf8');
+  assert.match(g6Page, /CfRealtimeAdapter/);
+  assert.match(g6Page, /syncRemotePeers/);
 });
+
+test(
+  'startGateServer onUnhandled hook serves custom proxy paths while defaulting unmatched routes to 404',
+  { timeout: TEST_TIMEOUT_MS },
+  async () => {
+    const gate = await withDeadline(
+      gateLib.startGateServer(
+        { '/': { type: gateLib.HTML_TYPE, body: 'ok' } },
+        {
+          isolation: false,
+          onUnhandled: (_req, res, url) => {
+            if (url === '/cf-sfu/sessions/new') {
+              res.writeHead(200, { 'Content-Type': 'application/json' });
+              res.end(JSON.stringify({ sessionId: 'cf-test-sess' }));
+              return;
+            }
+            res.writeHead(404);
+            res.end('Not found');
+          },
+        },
+      ),
+      NET_DEADLINE_MS,
+      'startGateServer(onUnhandled)',
+    );
+    try {
+      const hit = await fetchBounded(`${gate.baseUrl}/cf-sfu/sessions/new`);
+      assert.equal(hit.status, 200);
+      assert.deepEqual(await hit.json(), { sessionId: 'cf-test-sess' });
+      const miss = await fetchBounded(`${gate.baseUrl}/other`);
+      assert.equal(miss.status, 404);
+    } finally {
+      gate.close();
+    }
+  },
+);
+
+test(
+  'G6 runner fails closed (exit 1, K4) when KN_G6_SFU=cloudflare-realtime lacks credentials or has invalid endpoint',
+  { timeout: TEST_TIMEOUT_MS },
+  async () => {
+    const runner = join(BROWSER_DIR, 'v2-sfu-datachannel-bench.mjs');
+    const missingBoth = await runNode([runner], { KN_G6_SFU: 'cloudflare-realtime' });
+    assert.equal(missingBoth.timedOut, false);
+    assert.equal(missingBoth.code, 1);
+    assert.match(missingBoth.stderr, /K4 FAIL-CLOSED: Cloudflare Realtime SFU requires CF_REALTIME_APP_ID/);
+
+    const missingToken = await runNode([runner], {
+      KN_G6_SFU: 'cloudflare-realtime',
+      CF_REALTIME_APP_ID: 'app-only',
+    });
+    assert.equal(missingToken.code, 1);
+    assert.match(missingToken.stderr, /K4 FAIL-CLOSED: Cloudflare Realtime SFU requires CF_REALTIME_APP_ID/);
+
+    const badEndpoint = await runNode([runner], {
+      KN_G6_SFU: 'cloudflare-realtime',
+      CF_REALTIME_APP_ID: 'app-id',
+      CF_REALTIME_API_TOKEN: 'api-tok',
+      CF_REALTIME_ENDPOINT: 'ftp://invalid.example',
+    });
+    assert.equal(badEndpoint.code, 1);
+    assert.match(badEndpoint.stderr, /K4 FAIL-CLOSED: CF_REALTIME_ENDPOINT/);
+
+    const badChoice = await runNode([runner], { KN_G6_SFU: 'invalid-sfu' });
+    assert.equal(badChoice.code, 1);
+    assert.match(badChoice.stderr, /K4 FAIL-CLOSED: KN_G6_SFU="invalid-sfu" is invalid/);
+  },
+);

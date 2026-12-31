@@ -2,7 +2,8 @@
  * G6 browser-side bench (served as a module by tests/browser/v2-sfu-datachannel-bench.mjs).
  *
  * Exercises the production transport code, not a re-implementation of it:
- *   - `LiveKitAdapter` (web/transport/livekit-adapter.ts) for the SFU path, incl. its 32 KiB control framing.
+ *   - `LiveKitAdapter` (web/transport/livekit-adapter.ts) or `CfRealtimeAdapter` (web/transport/cf-realtime-adapter.ts)
+ *     for the SFU path, incl. LiveKit's 32 KiB control framing.
  *   - `ResumableTransferSender` / `ResumableTransferReceiver` (web/transport/resumable-transfer.ts) for the transfer,
  *     with the sender's own 16 KiB chunking and `bufferedAmount` high/low-water backpressure rules.
  *   - `ControlMessageSchema` (shared/protocol/control-schemas.ts) validating every control message sent and received.
@@ -15,6 +16,7 @@
  *   skip-ack      the transfer receiver never acknowledges progress (sender must stall at the high-water mark)
  */
 import {
+  CfRealtimeAdapter,
   ControlMessageSchema,
   DEFAULT_HIGH_WATER_BYTES,
   DEFAULT_LOW_WATER_BYTES,
@@ -142,27 +144,89 @@ async function measureMesh4pRtt(samples) {
   }
 }
 
+const PING_MAGIC = 0x474e4950; // 'PING' LE (bytes 0..3; avoids matching INPUT_WIRE_VERSION=3 in peekInputSlot)
+
+async function waitCfChannelsOpen(adapters, syncErrors, timeoutMs = 15_000) {
+  await withTimeout(
+    (async () => {
+      for (;;) {
+        if (syncErrors.length > 0) throw new Error(`CF Realtime remote sync error: ${syncErrors[0]}`);
+        if (
+          adapters.every((a) => {
+            const diag = a.getDiagnostics();
+            return diag.state === 'connected' && diag.inputsChannelOpen && diag.controlChannelOpen;
+          })
+        ) {
+          return;
+        }
+        await sleep(25);
+      }
+    })(),
+    timeoutMs,
+    'Cloudflare Realtime local DataChannels open',
+  );
+}
+
 async function connectAdapters(cfg, roomId, tokens) {
-  const adapters = [];
-  for (let slot = 0; slot < tokens.length; slot += 1) {
-    const adapter = new LiveKitAdapter(
-      cfg.loopback
-        ? { localSlot: slot, loadLiveKit: loopbackLiveKitLoader(cfg.loopbackMaxPacketBytes) }
-        : { localSlot: slot },
-    );
-    await adapter.connect({
-      provider: 'livekit',
-      endpointUrl: cfg.loopback ? `loopback://${roomId}` : cfg.livekitUrl,
-      sessionId: roomId,
-      token: tokens[slot],
-      role: 'player',
-      expiresAtMs: Date.now() + 600_000,
-    });
-    adapters.push(adapter);
+  if (cfg.sfuBackend === 'cloudflare-realtime') {
+    const syncErrors = [];
+    const adapters = [];
+    try {
+      for (let slot = 0; slot < tokens.length; slot += 1) {
+        const adapter = new CfRealtimeAdapter({
+          localSlot: slot,
+          onRemoteSyncError: (msg) => syncErrors.push(msg),
+        });
+        await adapter.connect({
+          provider: 'cloudflare-realtime',
+          endpointUrl: cfg.cfProxyUrl,
+          sessionId: roomId,
+          token: 'g6-bench-proxy',
+          role: 'player',
+          expiresAtMs: Date.now() + 600_000,
+          iceServers: cfg.cfIceServers,
+        });
+        adapters.push(adapter);
+      }
+      const peers = adapters.map((a, slot) => {
+        const sessionId = a.getDiagnostics().sessionId;
+        if (!sessionId) throw new Error(`CfRealtimeAdapter slot ${slot} missing sessionId after connect`);
+        return { slot, sessionId };
+      });
+      await Promise.all(adapters.map((a) => a.syncRemotePeers(peers)));
+      await waitCfChannelsOpen(adapters, syncErrors);
+      return adapters;
+    } catch (err) {
+      for (const a of adapters) a.disconnect();
+      throw err;
+    }
   }
-  // Wait briefly for SFU participant discovery / DataChannel establishment across peers.
-  await sleep(800);
-  return adapters;
+
+  const adapters = [];
+  try {
+    for (let slot = 0; slot < tokens.length; slot += 1) {
+      const adapter = new LiveKitAdapter(
+        cfg.loopback
+          ? { localSlot: slot, loadLiveKit: loopbackLiveKitLoader(cfg.loopbackMaxPacketBytes) }
+          : { localSlot: slot },
+      );
+      await adapter.connect({
+        provider: 'livekit',
+        endpointUrl: cfg.loopback ? `loopback://${roomId}` : cfg.livekitUrl,
+        sessionId: roomId,
+        token: tokens[slot],
+        role: 'player',
+        expiresAtMs: Date.now() + 600_000,
+      });
+      adapters.push(adapter);
+    }
+    // Wait briefly for SFU participant discovery / DataChannel establishment across peers.
+    await sleep(800);
+    return adapters;
+  } catch (err) {
+    for (const a of adapters) a.disconnect();
+    throw err;
+  }
 }
 
 async function measureSfuRtt(cfg, roomId, tokens) {
@@ -176,35 +240,41 @@ async function measureSfuRtt(cfg, roomId, tokens) {
         if (fromSlot !== 0) return;
         const echo = new Uint8Array(payload.byteLength);
         echo.set(payload);
-        echo[4] = slot; // Tag responder slot
+        echo[8] = slot; // Tag responder slot
         if (echoDelayMs > 0) setTimeout(() => adapters[slot].sendInputs(echo), echoDelayMs);
         else adapters[slot].sendInputs(echo);
       });
     }
 
     // Warmup handshake until all remote slots are receiving and echoing.
-    const warmDeadline = performance.now() + 8000;
+    const warmDeadline = performance.now() + 12_000;
     let warmed = false;
     while (!warmed && performance.now() < warmDeadline) {
       const seen = new Set();
       const unsub = adapters[0].onInputs((_from, data) => {
-        if (data.byteLength >= 8 && new DataView(data.buffer, data.byteOffset).getUint32(0, true) === 0xffffffff) {
-          seen.add(data[4]);
+        if (data.byteLength < 12) return;
+        const view = new DataView(data.buffer, data.byteOffset);
+        if (view.getUint32(0, true) === PING_MAGIC && view.getUint32(4, true) === 0xffffffff) {
+          seen.add(data[8]);
         }
       });
       const probe = new Uint8Array(16);
-      new DataView(probe.buffer).setUint32(0, 0xffffffff, true);
+      const pv = new DataView(probe.buffer);
+      pv.setUint32(0, PING_MAGIC, true);
+      pv.setUint32(4, 0xffffffff, true);
       adapters[0].sendInputs(probe);
       await sleep(250);
       unsub();
       if (seen.size >= peerCount) warmed = true;
     }
-    if (!warmed) throw new Error('SFU DataChannel peers did not establish echo within 8s');
+    if (!warmed) throw new Error('SFU DataChannel peers did not establish echo within 12s');
 
     const rtts = [];
     for (let i = 0; i < cfg.samples; i += 1) {
       const payload = new Uint8Array(48);
-      new DataView(payload.buffer).setUint32(0, i + 1, true);
+      const pv = new DataView(payload.buffer);
+      pv.setUint32(0, PING_MAGIC, true);
+      pv.setUint32(4, i + 1, true);
       const t0 = performance.now();
       await new Promise((resolve, reject) => {
         const seen = new Set();
@@ -213,9 +283,10 @@ async function measureSfuRtt(cfg, roomId, tokens) {
           reject(new Error(`SFU RTT timeout at sample ${i} (seen=${seen.size}/${peerCount})`));
         }, 5000);
         const unsub = adapters[0].onInputs((_from, data) => {
-          if (data.byteLength < 8) return;
-          if (new DataView(data.buffer, data.byteOffset).getUint32(0, true) === i + 1) {
-            seen.add(data[4]);
+          if (data.byteLength < 12) return;
+          const dv = new DataView(data.buffer, data.byteOffset);
+          if (dv.getUint32(0, true) === PING_MAGIC && dv.getUint32(4, true) === i + 1) {
+            seen.add(data[8]);
             if (seen.size >= peerCount) {
               clearTimeout(timer);
               unsub();
@@ -445,10 +516,44 @@ async function transferOverDirect(cfg, payload) {
   }
 }
 
+async function waitControlAndInputsReady(a0, a1) {
+  const deadline = performance.now() + 12_000;
+  let ctrlReady = false;
+  let inputsReady = false;
+  const unsubCtrl = a1.onControl((_from, msg) => {
+    if (msg.type === 'gap-ask' && msg.attemptId === 1 && msg.targetSlot === 1 && msg.fromFrame === 0) {
+      ctrlReady = true;
+    }
+  });
+  const unsubIn = a0.onInputs((_from, data) => {
+    if (data.byteLength < 8) return;
+    const dv = new DataView(data.buffer, data.byteOffset);
+    if (dv.getUint32(0, true) === PING_MAGIC && dv.getUint32(4, true) === 0xfffffffe) inputsReady = true;
+  });
+  const ping = new Uint8Array(8);
+  const pv = new DataView(ping.buffer);
+  pv.setUint32(0, PING_MAGIC, true);
+  pv.setUint32(4, 0xfffffffe, true);
+  try {
+    while ((!ctrlReady || !inputsReady) && performance.now() < deadline) {
+      if (!ctrlReady) a0.sendControl({ type: 'gap-ask', attemptId: 1, targetSlot: 1, fromFrame: 0, toFrame: 0 }, 1);
+      if (!inputsReady) a1.sendInputs(ping);
+      await sleep(150);
+    }
+    if (!ctrlReady || !inputsReady) {
+      throw new Error(`SFU control/inputs readiness timed out (ctrl=${ctrlReady}, inputs=${inputsReady})`);
+    }
+  } finally {
+    unsubCtrl();
+    unsubIn();
+  }
+}
+
 async function measureControlPlane(cfg) {
   const payload = randomBytes(cfg.transferBytes, 0x6b6e);
   const adapters = await connectAdapters(cfg, cfg.roomSize, cfg.tokensSize);
   try {
+    await waitControlAndInputsReady(adapters[0], adapters[1]);
     const size = await probeControlSize(cfg, adapters);
     const sfuTransfer = await transferOverSfu(cfg, adapters, payload);
     return { size, sfuTransfer, directTransfer: await transferOverDirect(cfg, payload) };
