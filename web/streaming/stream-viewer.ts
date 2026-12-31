@@ -1,4 +1,4 @@
-import { PLAY_IDS } from '../play/play-ids.ts';
+import { PLAY_IDS } from '../site/dom-tokens.ts';
 
 export const STREAM_OVERLAY_CLASS = 'kn-stream-overlay';
 

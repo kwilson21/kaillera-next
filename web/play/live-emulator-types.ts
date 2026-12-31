@@ -9,6 +9,7 @@ import type { FrontierWaitHandle } from './core-host.ts';
 import type { EngineBootInfo } from './engine-session.ts';
 import type { NeuralStorageLike } from './neural-weights.ts';
 import type { MatchRecoveryPhase } from './notices-model.ts';
+import type { PlayRoomEmulatorHub } from './play-room-hub.ts';
 import type { LoadedRomRecord } from './rom-library.ts';
 import type { PlaySessionController } from './session-controller.ts';
 import type { ShellEvent } from './shell-machine.ts';
@@ -31,6 +32,7 @@ export interface LiveEmulatorOptions {
   readonly transport: TransportAdapter;
   readonly roomId: string;
   readonly soloRequested: boolean;
+  readonly hub?: PlayRoomEmulatorHub | undefined;
   readonly onStatus: (message: string) => void;
   readonly onCanvasReplaced?: (canvas: HTMLCanvasElement) => void;
   readonly onShellEvent?: (event: ShellEvent) => void;

@@ -284,6 +284,8 @@ export function mountMatchHistoryBinder(opts: MatchHistoryBinderOptions): MatchH
     try {
       const url = `/api/v2/rooms/${encodeURIComponent(roomId)}/matches`;
       const init: RequestInit = { method: 'GET', cache: 'no-store' };
+      const token = getAuthToken();
+      if (token) init.headers = { Authorization: `Bearer ${token}` };
       if (signal) init.signal = signal;
       const res = await fetchImpl(url, init);
       if (disposed || seq !== fetchSeq || !res.ok) return;

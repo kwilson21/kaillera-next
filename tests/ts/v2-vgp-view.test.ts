@@ -565,3 +565,11 @@ test('vgp-view and vgp-touch satisfy CSP, hygiene, and 500-LOC invariants', () =
     assert.equal(/\bsetTimeout\s*\(/.test(content), false, `${relPath} setTimeout`);
   }
 });
+
+test('vgp-view and vgp-bounds import shared DOM tokens from web/site (no web/play cycle)', () => {
+  for (const rel of ['web/ui/virtual-gamepad/vgp-view.ts', 'web/ui/virtual-gamepad/vgp-bounds.ts']) {
+    const src = readFileSync(resolve(ROOT, rel), 'utf8');
+    assert.match(src, /from '\.\.\/\.\.\/site\/dom-tokens\.ts'/);
+    assert.doesNotMatch(src, /from '\.\.\/\.\.\/play\//);
+  }
+});

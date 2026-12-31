@@ -5,6 +5,7 @@ import { gameModeToHostMode } from './host-settings.ts';
 import { buildInviteLinks, navigateToSpectate } from './invite-url.ts';
 import { setShown, type VisibilityTarget } from './dom-visibility.ts';
 import { PLAY_IDS } from './play-ids.ts';
+import { resolveShellHub, type PlayRoomShellHub } from './play-room-hub.ts';
 import {
   initShellState,
   shellView,
@@ -77,7 +78,7 @@ export function applyShellView(doc: Document, view: ShellViewModel, debugUi: boo
   }
 }
 
-export interface ShellBinderOptions {
+export interface ShellBinderOptions extends PlayRoomShellHub {
   readonly doc: Document;
   readonly localPid: string;
   readonly soloRequested: boolean;
@@ -88,18 +89,8 @@ export interface ShellBinderOptions {
   readonly sfuProvider?: SfuProviderKind | undefined;
   readonly clipboard?: ClipboardTarget | null | undefined;
   readonly onCopyStatus?: ((message: string) => void) | undefined;
-  readonly onScreenChange?: ((screen: PrimaryScreen, inLobby: boolean) => void) | undefined;
-  readonly onHostControlsRender?: ((hostShown: boolean, mode: ShellMode, authoritative: boolean) => void) | undefined;
-  readonly onDialogChange?: ((dialog: ShellDialog) => void) | undefined;
-  readonly onOverlayChange?: ((overlay: ShellOverlay) => void) | undefined;
-  readonly onRemapOverlayClosed?: (() => void) | undefined;
-  readonly onGestureAck?: (() => void) | undefined;
-  readonly onGestureAudioUnlock?: (() => void) | undefined;
-  readonly getAudioState?: (() => string) | undefined;
   readonly navigate?: ((url: string) => void) | undefined;
-  readonly onWatchInstead?: (() => void) | undefined;
-  readonly onEndMatch?: (() => void) | undefined;
-  readonly onLeave?: () => void;
+  readonly hub?: PlayRoomShellHub | undefined;
 }
 
 export interface ShellBinder {
@@ -119,7 +110,8 @@ export interface ShellBinder {
 
 /** Wires `shell-machine.ts` state transitions and visibility onto the play-v2 DOM. */
 export function createShellBinder(opts: ShellBinderOptions): ShellBinder {
-  const { doc, localPid, soloRequested, debugUi, compatSupported = true, onLeave } = opts;
+  const { doc, localPid, soloRequested, debugUi, compatSupported = true } = opts;
+  const cb = resolveShellHub(opts);
   let activePid = localPid;
   // Solo mode still waits on the ROM picker overlay until a local ROM is supplied/booting starts.
   let state = initShellState({ soloRequested: false, compatSupported });
@@ -147,26 +139,26 @@ export function createShellBinder(opts: ShellBinderOptions): ShellBinder {
     applyShellView(doc, effectiveView, debugUi);
     const prevRemap = lastIngameRemapOpen;
     lastIngameRemapOpen = Boolean(effectiveView.shown[PLAY_IDS.ingameRemap]);
-    if (prevRemap && !lastIngameRemapOpen) opts.onRemapOverlayClosed?.();
+    if (prevRemap && !lastIngameRemapOpen) cb.onRemapOverlayClosed?.();
     const inLobby = Boolean(effectiveView.shown[PLAY_IDS.overlay]);
     if (effectiveView.screen !== lastScreen || inLobby !== lastInLobby) {
       lastScreen = effectiveView.screen;
       lastInLobby = inLobby;
-      opts.onScreenChange?.(effectiveView.screen, inLobby);
+      cb.onScreenChange?.(effectiveView.screen, inLobby);
     }
     const activeDialog: ShellDialog =
       effectiveView.screen === 'lobby' && previewPhase !== 'none' ? 'none' : state.activeDialog;
     if (activeDialog !== lastDialog) {
       lastDialog = activeDialog;
-      opts.onDialogChange?.(activeDialog);
+      cb.onDialogChange?.(activeDialog);
     }
     const curOverlay = state.screen === 'lobby' && previewPhase === 'playing' ? previewOverlay : state.activeOverlay;
     doc.getElementById(PLAY_IDS.toolbarInfo)?.classList?.toggle?.('active', curOverlay === PLAY_IDS.infoOverlay);
     if (curOverlay !== lastOverlay) {
       lastOverlay = curOverlay;
-      opts.onOverlayChange?.(curOverlay);
+      cb.onOverlayChange?.(curOverlay);
     }
-    opts.onHostControlsRender?.(
+    cb.onHostControlsRender?.(
       Boolean(effectiveView.shown[PLAY_IDS.hostControls]),
       authoritativeMode ?? state.mode,
       authoritativeMode !== undefined,
@@ -210,10 +202,10 @@ export function createShellBinder(opts: ShellBinderOptions): ShellBinder {
     let effectiveEvent: ShellEvent = event;
     const isLocalPlayer = !lastIsWatchReceiver && state.role !== 'spectator';
     if (state.screen === 'loading' && isLocalPlayer) {
-      const a = event.type === 'CORE_READY' && !gestureAcked ? opts.getAudioState?.() : null;
+      const a = event.type === 'CORE_READY' && !gestureAcked ? cb.getAudioState?.() : null;
       if (a === 'suspended' || a === 'interrupted')
         [pendingCoreReadyWhileGesture, effectiveEvent] = [true, { type: 'NEED_GESTURE' }];
-      else if (event.type === 'NEED_GESTURE' && opts.onGestureAudioUnlock) pendingCoreReadyWhileGesture = true;
+      else if (event.type === 'NEED_GESTURE' && cb.onGestureAudioUnlock) pendingCoreReadyWhileGesture = true;
     }
     if (state.screen === 'lobby' && previewPhase === 'playing') {
       if (event.type === 'OPEN_OVERLAY') return ((previewOverlay = event.overlay), render(), state);
@@ -272,13 +264,13 @@ export function createShellBinder(opts: ShellBinderOptions): ShellBinder {
       dispatch({ type: 'OPEN_DIALOG', dialog: PLAY_IDS.hostLeaveDialog });
       return;
     }
-    onLeave?.();
+    cb.onLeave?.();
     dispatch({ type: 'RETURN_TO_LOBBY' });
   };
   const endMatchClick = (): void => {
     dispatch({ type: 'CLOSE_OVERLAY' });
     if (state.screen === 'playing' && state.role === 'host' && !soloRequested) {
-      if (opts.onEndMatch) opts.onEndMatch();
+      if (cb.onEndMatch) cb.onEndMatch();
       else dispatch({ type: 'RETURN_TO_LOBBY' });
     }
   };
@@ -287,7 +279,7 @@ export function createShellBinder(opts: ShellBinderOptions): ShellBinder {
     endMatchClick();
   });
   listenClick(PLAY_IDS.watchInsteadBtn, () => {
-    if (opts.onWatchInstead) return opts.onWatchInstead();
+    if (cb.onWatchInstead) return cb.onWatchInstead();
     navigateToSpectate({
       origin: opts.origin,
       roomCode: opts.roomCode,
@@ -299,11 +291,11 @@ export function createShellBinder(opts: ShellBinderOptions): ShellBinder {
   const ackGesture = (): void => {
     if (state.screen !== 'gesture') return;
     gestureAcked = true;
-    opts.onGestureAudioUnlock?.();
+    cb.onGestureAudioUnlock?.();
     const replayCoreReady = pendingCoreReadyWhileGesture;
     pendingCoreReadyWhileGesture = false;
     const nextAfterAck = dispatch({ type: 'GESTURE_ACK' });
-    opts.onGestureAck?.();
+    cb.onGestureAck?.();
     if (replayCoreReady && nextAfterAck.screen === 'loading') dispatch({ type: 'CORE_READY' });
   };
   listenClick(PLAY_IDS.gesturePrompt, ackGesture);
