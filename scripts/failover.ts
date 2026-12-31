@@ -6,6 +6,7 @@ import { isValidHttpOrigin, isValidWsOrigin } from '../web/site/runtime-config.t
 import {
   DEFAULT_MAX_BACKUP_AGE_HOURS,
   DEFAULT_TIMEOUT_MS,
+  FailoverTargetSchema,
   checkFreshBackup,
   diagnoseEndpoints,
   evaluatePreflightChecks,
@@ -14,6 +15,7 @@ import {
   runPreflight,
   type CheckResult,
   type DiagnoseOptions,
+  type FailoverTarget,
   type PreflightOptions,
   type ProbeReport,
   type VerifyOptions,
@@ -22,6 +24,7 @@ import {
 export {
   DEFAULT_MAX_BACKUP_AGE_HOURS,
   DEFAULT_TIMEOUT_MS,
+  FailoverTargetSchema,
   checkFreshBackup,
   diagnoseEndpoints,
   evaluatePreflightChecks,
@@ -29,6 +32,7 @@ export {
   runPreflight,
   type CheckResult,
   type DiagnoseOptions,
+  type FailoverTarget,
   type PreflightOptions,
   type ProbeReport,
   type VerifyOptions,
@@ -37,9 +41,7 @@ export {
 export const DEFAULT_FAILOVER_STATE_PATH = 'deploy/openorange/failover-state.json';
 export const DEFAULT_DESEC_API = 'https://desec.io/api/v1';
 
-export const FailoverTargetSchema = z.enum(['cloudflare', 'home-box']);
 const SfuProviderSchema = z.enum(['cloudflare-realtime', 'livekit']);
-export type FailoverTarget = z.infer<typeof FailoverTargetSchema>;
 
 export const FailoverStateSchema = z
   .object({

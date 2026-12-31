@@ -5,8 +5,35 @@ import {
   reassembleControlChunk as reassembleLiveKitControlChunk,
   type PendingControlChunkEntry,
 } from './cf-realtime-codec.ts';
-import type { SfuMediaSenderLike, SfuMediaTrackLike, SfuPublishedTrack, SfuRemoteMediaEvent } from './sfu-adapter.ts';
-import type { LiveKitRoomLike } from './livekit-adapter.ts';
+import type {
+  RtcStatsReportView,
+  SfuMediaSenderLike,
+  SfuMediaTrackLike,
+  SfuPublishedTrack,
+  SfuRemoteMediaEvent,
+} from './sfu-adapter.ts';
+
+export interface LiveKitPublishOptions {
+  readonly reliable: boolean;
+  readonly topic: string;
+  readonly destinationIdentities?: readonly string[];
+}
+
+export type LiveKitDataHandler = (payload: Uint8Array, topic: string | undefined, participantIdentity?: string) => void;
+
+export interface LiveKitRoomLike {
+  connect(url: string, token: string): Promise<void>;
+  disconnect(): Promise<void>;
+  publishData(payload: Uint8Array<ArrayBuffer>, options: LiveKitPublishOptions): Promise<void>;
+  onDataReceived(handler: LiveKitDataHandler): () => void;
+  onReconnecting(handler: () => void): () => void;
+  onReconnected(handler: () => void): () => void;
+  onDisconnected(handler: () => void): () => void;
+  publishTrack?(track: SfuMediaTrackLike, opts?: { readonly name?: string }): Promise<SfuMediaSenderLike | null>;
+  unpublishTrack?(track: SfuMediaTrackLike): Promise<void>;
+  onTrackSubscribed?(handler: (track: SfuMediaTrackLike, participantIdentity: string) => void): () => void;
+  getRtcStatsReport?(): Promise<RtcStatsReportView | null>;
+}
 
 export {
   LIVEKIT_CONTROL_CHUNK_BYTES,
