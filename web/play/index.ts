@@ -21,7 +21,7 @@ import type { MountedPlayApp, MountPlayV2Options } from './play-app-types.ts';
 import { mountPlayChromeRuntime, type PlayChromeRuntimeHandle } from './play-chrome-runtime.ts';
 import { PLAY_IDS } from './play-ids.ts';
 import { mountPlayMatchSaveRuntime } from './play-match-save-runtime.ts';
-import { createPlayRoomHub, disposeAll, syncRoomViewAll, syncStreamReady } from './play-room-hub.ts';
+import * as hubLib from './play-room-hub.ts';
 import { bindPlayUiDom, PlayUiViewModel } from './play-ui.ts';
 import { readRoomPassword } from './room-password.ts';
 import { resolveSealFrontier } from './seal-sync.ts';
@@ -97,7 +97,7 @@ export async function mountPlayV2Dom(
     getReconnectToken: getTok,
   });
   const { coordinator, transfers } = playTransport;
-  const hub = createPlayRoomHub();
+  const hub = hubLib.createPlayRoomHub();
   let [audioMuted, lastStatsFrame, resyncCount, lastAttempt] = [false, 0, 0, 0];
   let [viewModel, controllerRef]: [PlayUiViewModel | null, PlaySessionController | null] = [null, null];
   let [wsClientRef, liveEmulator]: [RoomWsClient | null, LiveEmulatorHandle | null] = [null, null];
@@ -126,8 +126,8 @@ export async function mountPlayV2Dom(
   let gamepadUi: ReturnType<typeof mountGamepadUiBinder> | null = null;
   const hostRomSync = hostRom.createHostRomRuntime(doc, () => wsClientRef, getPid);
   const disposeActive = (): void => {
-    disposeAll([streamingRuntime, liveEmulator, connectGuards, gamepadUi, chromeRuntime]);
-    disposeAll([s7BindersRef, observability, netsimDev, playTransport]);
+    hubLib.disposeAll([streamingRuntime, liveEmulator, connectGuards, gamepadUi, chromeRuntime]);
+    hubLib.disposeAll([s7BindersRef, observability, netsimDev, playTransport]);
     [streamingRuntime, liveEmulator, gamepadUi, s7BindersRef] = [null, null, null, null];
   };
   const { connectGuards, closedGuard, onWsError } = hostReturn.createPlayConnectionGuards({
@@ -138,7 +138,7 @@ export async function mountPlayV2Dom(
     getPid,
     isLeaving: () => isLeaving,
     onRedirectStart: () => (isLeaving = true),
-    cleanup: () => void [disposeActive(), wsClientRef?.close(), controllerRef?.close()],
+    cleanup: () => hubLib.cleanupPlayConnection(disposeActive, wsClientRef, controllerRef),
     goHome,
     showFatal: (m, o) => s6BindersRef?.showFatalError(m, o),
     getShellBinder: () => shellBinder,
@@ -159,8 +159,8 @@ export async function mountPlayV2Dom(
     getReconnectToken: () => wsClientRef?.getReconnectToken() ?? null,
     getSpectatorToken: () => wsClientRef?.getSpectatorToken() ?? null,
     createTransport: (provider, slot) => createSfuTransport(provider, slot, (msg) => connectGuards.handleSfuError(msg)),
-    onConnected: () => void [streamingRuntime?.handleTransportState('connected'), s7BindersRef?.onTransportConnected()],
-    onError: (msg) => void [streamingRuntime?.handleTransportState('disconnected'), connectGuards.handleSfuError(msg)],
+    onConnected: () => hubLib.handleSfuConnected(streamingRuntime, s7BindersRef),
+    onError: (msg) => hubLib.handleSfuError(streamingRuntime, (m) => connectGuards.handleSfuError(m), msg),
   });
   const wsClient = (wsClientRef = new RoomWsClient({
     url: wsUrl,
@@ -223,7 +223,7 @@ export async function mountPlayV2Dom(
       observability.syncRoomView(view);
     },
     net: (view) => {
-      syncRoomViewAll(view, playTransport, matchSaveRuntime);
+      hubLib.syncRoomViewAll(view, playTransport, matchSaveRuntime);
       coordinator.syncRoomView(view, activePid);
       hostRomSync.onRoomView(view);
       liveEmulator?.applyRoomView(view);
@@ -231,7 +231,7 @@ export async function mountPlayV2Dom(
     },
     ui: (view) => {
       shellBinder?.syncFromRoomView(view, hostReturn.computeHasReadyRom(view, activePid, liveEmulator));
-      syncRoomViewAll(view, chromeRuntime, s7BindersRef);
+      hubLib.syncRoomViewAll(view, chromeRuntime, s7BindersRef);
       hostSettingsBinder?.syncFromRoomView(view);
       const canClaim = view.state === 'lobby' && isSpectator() && !watchOnly;
       s3b.syncRoomRoster(slice3Binders.roster, view, activePid, canClaim, localHints);
@@ -255,15 +255,14 @@ export async function mountPlayV2Dom(
     onAudioFlush: () => audioRing.flush(),
     onResumeSavedMatch: (meta) => void matchSaveRuntime.onResumeSavedMatch(meta),
     onDiscardSavedMatch: (meta) => matchSaveRuntime.onDiscardSavedMatch(meta),
-    onLeave: () =>
-      void [
-        (isLeaving = true),
-        observability.onPageHide(),
-        matchSaveRuntime.clearSavedMatch(false),
-        disposeActive(),
-        hostReturn.leaveCleanup(launch.roomId, activePid, shellBinder, playSiteChrome, matchSaveRuntime.store),
-        goHome('/'),
-      ],
+    onLeave: () => {
+      isLeaving = true;
+      observability.onPageHide();
+      matchSaveRuntime.clearSavedMatch(false);
+      disposeActive();
+      hostReturn.leaveCleanup(launch.roomId, activePid, shellBinder, playSiteChrome, matchSaveRuntime.store);
+      goHome('/');
+    },
   });
   const unbindDom = bindPlayUiDom(viewModel, elements);
   const ac = new AbortController();
@@ -353,10 +352,8 @@ export async function mountPlayV2Dom(
     onToast: (msg) => noticesBinder.showToast(msg, 'info'),
   }));
   hub.bindShellHub({
-    onScreenChange: (s, l) => {
-      void [noticesBinder.placeNotices(l), playSiteChrome?.feedback.syncVisibility(), chromeRuntime?.syncScreen(s)];
-      void [gamepadUi?.vgpRuntime.syncScreen(s === 'playing', isSpectator()), gamepadUi?.sync()];
-    },
+    onScreenChange: (s, l) =>
+      hubLib.syncShellScreen(noticesBinder, playSiteChrome?.feedback, chromeRuntime, gamepadUi, s, l, isSpectator()),
     onHostControlsRender: (h, mode, auth) => hostSettingsBinder?.syncVisibility(h, mode, auth),
     onDialogChange: (dialog) => s6Binders.syncDialog(dialog),
     onOverlayChange: () => s6Binders.syncOverlay(),
@@ -405,8 +402,10 @@ export async function mountPlayV2Dom(
     toast: (msg, tone) => noticesBinder.showToast(msg, tone ?? 'info', 'audio'),
     resyncPhaseChange: (phase) => chromeRuntime?.syncResyncPhase(phase),
     nativePauseChange: (pause) => chromeRuntime?.syncNativePause(pause),
-    canvasReplaced: (c) =>
-      void [(hostCanvas = c), viewportBinder?.refresh(), streamingRuntime?.onHostCanvasReplaced(c)],
+    canvasReplaced: (c) => {
+      hostCanvas = c;
+      hubLib.applyHostCanvasReplaced(c, viewportBinder, streamingRuntime);
+    },
     streamingGuest: (a, l, h) => streamingRuntime?.onStreamingGuest(a, l, h),
     shellEvent: (event) => shellBinder?.dispatch(event),
     ownRomHashed: (hashed) => shellBinder?.noteOwnRom(hashed, controller.getLatestView()),
@@ -434,7 +433,7 @@ export async function mountPlayV2Dom(
       getAudioTrack: () => liveEmulator?.getAudioTrack() ?? null,
       onStatus: (msg) => viewModel?.setStatusMessage(msg),
       onUnmuteBannerChange: (open) => shellBinder?.dispatch({ type: 'SET_BANNER', key: 'unmutePrompt', open }),
-      onStreamReady: () => syncStreamReady(shellBinder),
+      onStreamReady: () => hubLib.syncStreamReady(shellBinder),
     });
     if (!watchOnly && inputSab && audioSab) {
       liveEmulator = mountLiveEmulator({
@@ -451,8 +450,7 @@ export async function mountPlayV2Dom(
         storage: opts.storage ?? undefined,
         gamepadManager: gamepadUi.gamepadManager,
         fetchImpl: opts.fetchImpl,
-        onRomLoaded: (r) =>
-          void [hostRomSync.noteLocalRom(r), s7Binders.setHostRom(r), matchSaveRuntime.onRomLoaded(r)],
+        onRomLoaded: (r) => hubLib.applyHostRomLoaded(r, hostRomSync, s7Binders, matchSaveRuntime),
         deferStartMatch: (r) => void (!s7Binders.deferUntilConsented('start-match', r) && r()),
         onStatus: (msg) => viewModel?.setStatusMessage(msg),
         onRomLoadTimeout: () => {
@@ -488,8 +486,8 @@ export async function mountPlayV2Dom(
       ac.abort();
       [unbindBeforeUnload, unsubUiBanners, unbindDom, disposeActive].forEach((f) => f());
       slice3Binders.dispose();
-      disposeAll([playSiteChrome, hostSettingsBinder, matchSaveRuntime, s6Binders]);
-      disposeAll([shellBinder, noticesBinder, viewportBinder, hub]);
+      hubLib.disposeAll([playSiteChrome, hostSettingsBinder, matchSaveRuntime, s6Binders]);
+      hubLib.disposeAll([shellBinder, noticesBinder, viewportBinder, hub]);
       controller.close();
     },
   };
