@@ -13,6 +13,7 @@ import type { LiveEmulatorHandle, LiveEmulatorOptions } from './live-emulator-ty
 import { createLiveInputBridge, ExtAnchorBurst } from './live-input-bridge.ts';
 import { LiveNetplaySync } from './live-netplay-sync.ts';
 import * as neuralWeights from './neural-weights.ts';
+import { resolveEmulatorHub } from './play-room-hub.ts';
 import { mountResyncCoordinator } from './resync-coordinator.ts';
 import type { LoadedRomRecord } from './rom-library.ts';
 import { bindRomLoader } from './rom-loader.ts';
@@ -29,6 +30,7 @@ const isRoomHost = isRoomHostSlot;
 /** Connects stage `<canvas>`, ROM loader/library, controls, generation-tagged WebGL2 Worker, and SFU transport. */
 export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle {
   const { doc, stage, inputSab, audioSab, controller, transport, soloRequested, onStatus } = opts;
+  const emit = resolveEmulatorHub(opts);
   const dom = queryLiveEmulatorDom(doc);
   const { startMatchBtn, volSlider, delayAuto, optNeural, modeSelect, delaySelect, perfReadout } = dom;
   const { romOverlay, gameScreen, toolbar, hostControls, roomBtn, delayEffective, predictorSetting } = dom;
@@ -38,15 +40,15 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
     audioSab,
     volSlider,
     isPlayerActive: opts.isPlayerActive ?? (() => !resolveLibraryRole().isSpectator),
-    onToast: opts.onToast,
+    onToast: opts.onToast ?? opts.hub?.toast,
   });
   const setOverlay = (show: boolean, bar = !show): void =>
     void [setShown(romOverlay, show), setShown(gameScreen, !show), setShown(toolbar, bar)];
-  const showOverlay = (): void => void [opts.onShellEvent?.({ type: 'RETURN_TO_LOBBY' }), setOverlay(true)];
+  const showOverlay = (): void => void [emit.shellEvent({ type: 'RETURN_TO_LOBBY' }), setOverlay(true)];
   let retryInFlight = false;
   const aid = () => controller.getLatestView()?.attemptId ?? null;
   const failBoot = (m: string): void =>
-    void [(retryInFlight = false), opts.onBootRejected?.(aid()), showOverlay(), onStatus(m)];
+    void [(retryInFlight = false), emit.bootRejected(aid()), showOverlay(), onStatus(m)];
   const focusGame = (): void => {
     if (doc.activeElement instanceof HTMLElement) doc.activeElement.blur();
     const c = host.getCanvas();
@@ -86,7 +88,7 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
   const setNativePause = (p: NativePause | null, broadcast = false): void => {
     const changed = !nativePauseEqual(nativePause, p);
     nativePause = p;
-    if (changed) opts.onNativePauseChange?.(p);
+    if (changed) emit.nativePauseChange(p);
     if (broadcast) broadcastStreamingPause(p);
   };
   let resync: ReturnType<typeof mountResyncCoordinator> | null = null;
@@ -115,11 +117,11 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
           (session.getBootInfo()?.attemptId ?? 0) > 0 &&
           !resolveLibraryRole().isSpectator &&
           /suspended|interrupted/.test(audioState);
-        opts.onShellEvent?.({ type: needGesture ? 'NEED_GESTURE' : 'CORE_READY' });
-        if (!opts.onShellEvent) setOverlay(false);
+        emit.shellEvent({ type: needGesture ? 'NEED_GESTURE' : 'CORE_READY' });
+        if (!opts.onShellEvent && !opts.hub) setOverlay(false);
         if (!needGesture) focusGame();
         onStatus((runningText = describeRunning()));
-        opts.onCoreReady?.();
+        emit.coreReady();
         break;
       }
       case 'local-input': {
@@ -134,7 +136,7 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
         if (perfReadout) perfReadout.textContent = `${msg.fps} FPS · Frame ${msg.frame} · Rollbacks ${msg.rollbacks}`;
         if (nativePause !== null) broadcastStreamingPause(nativePause);
         const gameplayQuality = rttMeter.finalizeStatsGameplayQuality(msg.gameplayQuality);
-        opts.onStats?.({
+        emit.stats({
           fps: msg.fps,
           frame: msg.frame,
           rollbacks: msg.rollbacks,
@@ -177,7 +179,7 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
     workerUrl: CORE_WORKER_URL,
     startSealWait: opts.startSealWait,
     onMessage: handleWorkerMessage,
-    onCanvasReplaced: (c) => opts.onCanvasReplaced?.(c),
+    onCanvasReplaced: (c) => emit.canvasReplaced(c),
     onWorkerError: (message) => failBoot(`Core worker failed: ${message}`),
   });
 
@@ -197,14 +199,14 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
     ensureAudioStarted: () => audioRuntime.ensureStarted(),
     deferRestoreUntilReady: true,
     pushHostSnapshot: (f, b) => resync?.pushHostSnapshot(f, b) ?? Promise.resolve(false),
-    onStreamingGuest: opts.onStreamingGuest,
+    onStreamingGuest: opts.onStreamingGuest || opts.hub ? emit.streamingGuest : undefined,
     onSpectating: (attemptId: number) => {
       const [view, slot] = [controller.getLatestView(), controller.getLocalSlot()];
       const inAtt = Boolean(
         view && slot !== null && (view.attemptSlots?.includes(slot) ?? view.seats[slot]?.pid != null),
       );
-      if (opts.onStreamingGuest && (view?.mode === 'streaming' || !inAtt)) return;
-      opts.onBootRejected?.(attemptId);
+      if ((opts.onStreamingGuest || opts.hub) && (view?.mode === 'streaming' || !inAtt)) return;
+      emit.bootRejected(attemptId);
       showOverlay();
       onStatus(`Match #${attemptId} is in progress and you do not hold a seat in it.`);
     },
@@ -228,7 +230,7 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
     getLocalSlot: () => controller.getLocalSlot(),
     getAttemptId: () => session.getEngineAttemptId(),
     onPauseStateChange,
-    onResyncPhaseChange: opts.onResyncPhaseChange,
+    onResyncPhaseChange: emit.resyncPhaseChange,
     onResyncCompleted: (f, g) =>
       void [
         (resyncGen = g),
@@ -236,7 +238,7 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
         extBurst.reset(),
         sync.resetResyncBaseline(f),
         session.clearRemoteInputs(),
-        opts.onResyncCompleted?.(f, g),
+        emit.resyncCompleted(f, g),
       ],
     onStatus,
     onCommitTimeout: () =>
@@ -289,7 +291,7 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
     const isGuest = !soloRequested && view !== null && !isRoomHost(view, controller.getLocalSlot());
     const matchesHost = !isGuest || !view.romSha256 || record.sha256 === view.romSha256;
     if (startMatchBtn) startMatchBtn.disabled = false;
-    opts.onOwnRomHashed?.(matchesHost);
+    emit.ownRomHashed(matchesHost);
     if (matchesHost && !soloRequested && view?.state !== 'playing')
       onStatus(`Selected ${record.name} — ready to start.`);
     return session.setRom(record);
@@ -304,6 +306,7 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
     getHostHash: () => controller.getLatestView()?.romSha256 ?? null,
     onLoadTimeout: () => {
       opts.onRomLoadTimeout?.();
+      if (!opts.onRomLoadTimeout) emit.romLoadTimeout();
     },
     onRom: (record) => {
       if (disposed) return; // a load that was still hashing/caching when the user left
@@ -377,7 +380,7 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
       const view = controller.getLatestView();
       if (view?.state === 'playing' ? soloRequested || connectedPlayerCount(view) <= 1 : soloRequested && !view) {
         retryInFlight = true;
-        opts.onBootRetry?.(view?.attemptId ?? null);
+        emit.bootRetry(view?.attemptId ?? null);
         void session.retryBoot();
         onStatus('Retrying match connection…');
         return;
@@ -388,7 +391,7 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
     onReturnToLobby: () => {
       [retryInFlight, resyncPaused] = [false, false];
       void [setNativePause(null), audioRuntime.fadeIn?.(0), stallRecovery.clear()];
-      void [session.abortAttempt(), showOverlay(), opts.onReturnToLobby?.()];
+      void [session.abortAttempt(), showOverlay(), emit.returnToLobby()];
       const v = controller.getLatestView();
       if (v) setShown(hostControls, isRoomHost(v, controller.getLocalSlot()));
       onStatus('Returned to lobby.');
@@ -399,7 +402,7 @@ export function mountLiveEmulator(opts: LiveEmulatorOptions): LiveEmulatorHandle
     listen(roomBtn, 'click', () => {
       if (!romOverlay || (session.getEngineAttemptId() ?? 0) > 0) return; // a real attempt owns the screen
       const open = Boolean(romOverlay.hidden);
-      void [opts.onPreviewToggle?.(open), setOverlay(open, true), !open && focusGame()];
+      void [emit.previewToggle(open), setOverlay(open, true), !open && focusGame()];
     });
 
   return {
