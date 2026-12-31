@@ -2,14 +2,11 @@ import { z } from '../../../shared/zod-jitless.ts';
 import {
   mintFallbackTurnServers,
   normalizeFallbackTurnConfig,
+  type IceServerConfig,
   type NormalizedFallbackTurnConfig,
 } from './turn-fallback.ts';
 
-export interface IceServerConfig {
-  readonly urls: string | readonly string[];
-  readonly username?: string;
-  readonly credential?: string;
-}
+export type { IceServerConfig };
 
 export const DEFAULT_TURN_ENDPOINT = 'https://rtc.live.cloudflare.com/v1';
 export const DEFAULT_TURN_TTL_SEC = 600;

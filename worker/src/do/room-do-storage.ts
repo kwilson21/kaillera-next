@@ -1,22 +1,25 @@
 import type { ControlRtcSignal } from '../../../shared/protocol/control-schemas.ts';
-import { z } from '../../../shared/zod-jitless.ts';
+import type { z } from '../../../shared/zod-jitless.ts';
 import { DISCONNECT_GRACE_S, LOBBY_OWNER_GRACE_S, SILENT_ROOM_GRACE_S } from '../../../shared/constants.ts';
-import {
-  GameModeSchema,
-  RoomIdSchema,
-  SfuProviderSchema,
-  type DeviceType,
-  type GameMode,
-  type InputType,
-  type RoomView,
-  type SfuProvider,
-  type TrainingConsentStatus,
+import type {
+  DeviceType,
+  GameMode,
+  InputType,
+  RoomView,
+  SfuProvider,
+  TrainingConsentStatus,
 } from '../../../shared/protocol/room-schemas.ts';
 import type { FinalizedSeal, ResultSettlement, RoomDomain } from '../domain/room-state.ts';
 import type { PortableSqlStorage } from './do-schema.ts';
 import type { DurableObjectStateLike, DurableObjectStorageLike } from './lobby-do.ts';
 import type { UpsertRoomInput, UpsertRoomResult } from './lobby-view-store.ts';
-import { CF_SESSION_ID_REGEX, type EvictedSfuSession, type VerifyMemberResult } from './room-do-types.ts';
+import {
+  UpsertRoomResultSchema,
+  type UploadScopeResponseSchema,
+  type VerifyMemberResponseSchema,
+} from './room-do-rpc-schemas.ts';
+import { type EvictedSfuSession, type VerifyMemberResult } from './room-do-types.ts';
+export * from './room-do-rpc-schemas.ts';
 export { StoredRoomMatchSchema, type MarkKrecUploadedResult, type StoredRoomMatch } from './room-match-history.ts';
 
 export {
@@ -156,135 +159,6 @@ export interface RoomDOControllerOptions {
   readonly mutantIgnoreConnectionId?: boolean;
 }
 
-export const AllocateRoomRequestSchema = z
-  .object({
-    roomId: RoomIdSchema,
-    roomName: z.string().min(1).max(64),
-    gameId: z.string().max(64).nullable().optional(),
-    gameTitle: z.string().max(64).optional(),
-    mode: GameModeSchema,
-    listed: z.boolean(),
-    hasPassword: z.boolean(),
-    captureAllowed: z.boolean(),
-    sfuProvider: SfuProviderSchema.optional(),
-    passwordHash: z
-      .string()
-      .regex(/^[0-9a-f]{64}$/)
-      .nullable()
-      .optional(),
-    passwordSalt: z
-      .string()
-      .regex(/^[0-9a-f]{32}$/)
-      .nullable()
-      .optional(),
-  })
-  .strict();
-
-export const RegisterSfuSessionSchema = z
-  .object({
-    sessionId: z.string().regex(CF_SESSION_ID_REGEX),
-    slot: z.number().int().min(-1).max(3),
-    pid: z.string().min(1).max(64),
-    seatGeneration: z.number().int().min(0),
-    attemptId: z.number().int().min(0),
-  })
-  .strict()
-  .refine((d) => (d.slot === -1 && d.seatGeneration === 0) || (d.slot >= 0 && d.seatGeneration >= 1), {
-    message: 'Invalid SFU session slot/seatGeneration pairing',
-  });
-
-export const VerifySfuSessionSchema = z
-  .object({
-    sessionId: z.string().regex(CF_SESSION_ID_REGEX),
-    pid: z.string().min(1).max(64),
-    slot: z.number().int().min(-1).max(3),
-    seatGeneration: z.number().int().min(0),
-    remoteSessionIds: z.array(z.string().regex(CF_SESSION_ID_REGEX)).max(8).optional(),
-  })
-  .strict()
-  .refine((d) => (d.slot === -1 && d.seatGeneration === 0) || (d.slot >= 0 && d.seatGeneration >= 1), {
-    message: 'Invalid SFU session slot/seatGeneration pairing',
-  });
-
-export const ValidateUploadScopeSchema = z
-  .object({
-    pid: z.string().min(1).max(64),
-    seatGeneration: z.number().int().min(1),
-    attemptId: z.number().int().min(0),
-    tokenAttemptId: z.number().int().min(0).optional(),
-    slot: z.number().int().min(0).max(3).optional(),
-  })
-  .strict();
-
-export const VerifyMemberRequestSchema = z
-  .object({
-    pid: z.string().min(1).max(64).optional(),
-    seatGeneration: z.number().int().min(1).optional(),
-    tokenAttemptId: z.number().int().min(0).optional(),
-    spectatorPid: z.string().min(1).max(64).optional(),
-    forNewSfuSession: z.boolean().optional(),
-    forSfuCredentials: z.boolean().optional(),
-    forSfuProxy: z.boolean().optional(),
-  })
-  .strict();
-
-export const UploadScopeResponseSchema = z.object({
-  ok: z.boolean(),
-  reason: z.string().nullable().optional(),
-  slot: z.number().int().optional(),
-  seatGeneration: z.number().int().optional(),
-  attemptId: z.number().int().optional(),
-  romSha256: z.string().nullable().optional(),
-  sessionSaveHash: z.string().nullable().optional(),
-  captureAllowed: z.boolean().optional(),
-  allAttemptConsented: z.boolean().optional(),
-  anyContributorWithdrawn: z.boolean().optional(),
-});
-
-export const VerifyMemberResponseSchema = z.object({
-  ok: z.boolean(),
-  reason: z.string().nullable().optional(),
-  role: z.enum(['host', 'player', 'spectator']).optional(),
-  slot: z.number().int().optional(),
-  attemptId: z.number().int().optional(),
-  pinnedSfuProvider: SfuProviderSchema.optional(),
-  rateLimited: z.boolean().optional(),
-  turnEligible: z.boolean().optional(),
-});
-
-export const VerifySfuSessionResponseSchema = z.object({
-  ok: z.boolean(),
-  reason: z.string().nullable().optional(),
-});
-
-export const EvictedSfuSessionSchema = z.object({
-  sessionId: z.string(),
-  mids: z.array(z.string()),
-});
-
-export const RecordSfuSessionMidsSchema = z
-  .object({
-    sessionId: z.string().regex(CF_SESSION_ID_REGEX),
-    pid: z.string().min(1).max(64),
-    slot: z.number().int().min(-1).max(3),
-    seatGeneration: z.number().int().min(0),
-    mids: z.array(z.string().min(1).max(64)).max(32),
-  })
-  .strict();
-
-export const RecordSfuSessionMidsResponseSchema = z.object({
-  ok: z.boolean(),
-  reason: z.string().nullable().optional(),
-});
-
-export const RegisterSfuSessionResponseSchema = z.object({
-  ok: z.boolean(),
-  changed: z.boolean().optional(),
-  rateLimited: z.boolean().optional(),
-  reason: z.string().nullable().optional(),
-  evictedSessions: z.array(EvictedSfuSessionSchema).optional(),
-});
-
 interface MutableUploadScopeRes {
   ok: boolean;
   reason: string | null;
@@ -394,13 +268,6 @@ export interface LobbyPublisher {
   upsertRoom(input: UpsertRoomInput): Promise<UpsertRoomResult> | UpsertRoomResult;
   removeRoom?(roomId: string): Promise<boolean> | boolean;
 }
-
-export const UpsertRoomResultSchema = z
-  .object({
-    accepted: z.boolean(),
-    reason: z.enum(['accepted', 'removed-closed', 'stale-version']),
-  })
-  .strict();
 
 export function createNamespaceLobbyPublisher(ns: DurableObjectNamespaceLike): LobbyPublisher {
   return {
