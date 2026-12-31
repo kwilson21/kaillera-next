@@ -268,6 +268,7 @@ class ChampionGateTests(unittest.TestCase):
                 self.assertEqual(state_p.read_text(encoding="utf-8"), initial_state_raw)
                 self.assertEqual(json.loads(dec_p.read_text(encoding="utf-8"))["decision"], rep.decision)
 
+    def test_refresh_workflow_and_codeowners_contract(self) -> None:
         # Workflow dataset discovery, secret hygiene, and SHA pinning.
         wf = (REPO_ROOT / ".github" / "workflows" / "refresh-neural-predictor.yml").read_text(encoding="utf-8")
         for pat in ("'*.knrec'", "'*.knrec.gz'", "'*.krec'", "'*.krec.gz'"):
