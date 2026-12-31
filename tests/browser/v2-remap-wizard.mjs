@@ -91,6 +91,7 @@ async function main() {
     await desk.page.goto(`${srv.baseUrl}/play?room=${roomId}&pid=p-remap&name=RemapHost`, { waitUntil: 'load' });
 
     // 1. Open Controller Settings -> launch Quick Setup (Remap Wizard).
+    await click(desk.page, '.kn-lobby-tab[data-lobby-tab="settings"]');
     await click(desk.page, '#overlay-settings-btn');
     await wf(desk.page, () => Boolean(document.getElementById('controller-settings')?.classList.contains('open')));
     await click(desk.page, '#controller-settings .cs-quick-btn:has-text("Quick Setup")');
@@ -132,6 +133,7 @@ async function main() {
     const reloadedRaw = await desk.page.evaluate(() => localStorage.getItem('keyboard-mapping'));
     assert.equal(reloadedRaw, savedMapRaw, 'keyboard-mapping must persist across reload');
 
+    await click(desk.page, '.kn-lobby-tab[data-lobby-tab="settings"]');
     await click(desk.page, '#overlay-settings-btn');
     await wf(desk.page, () => Boolean(document.getElementById('controller-settings')?.classList.contains('open')));
     const keyLabels = await desk.page.evaluate(() =>
@@ -139,6 +141,7 @@ async function main() {
     );
     assert.ok(keyLabels.includes('U'), `Expected remapped key U in Controller Settings grid, got ${keyLabels}`);
     await click(desk.page, '#controller-settings .cs-close');
+    await click(desk.page, '.kn-lobby-tab[data-lobby-tab="play"]');
 
     // Start match and confirm remapped KeyU (A) + KeyO (B) drive live N64 inputs & #toolbar-remap opens #ingame-remap.
     await upRom(desk.page);

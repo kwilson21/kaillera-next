@@ -46,6 +46,6 @@ export function registerV2AssetRoutes(
           new Request(new URL(`${rewritten}${requestUrl.search}`, requestUrl.origin).toString(), c.req.raw),
         )
       : await deps.assetsFetcher(c.req.raw);
-    return maybeRewriteOgHtml(c.req.method, requestUrl, res, deps);
+    return maybeRewriteOgHtml(c.req.method, requestUrl, res, deps, c.req.raw.headers);
   });
 }
