@@ -1,7 +1,9 @@
 import { RoomIdSchema, type RoomView } from '../../../shared/protocol/room-schemas.ts';
 import { findKnownRom } from '../../../shared/roms/known-roms.ts';
 import { sanitizeUserText } from '../auth/admin.ts';
+import { extractClientIp } from '../auth/client-ip.ts';
 import type { LobbyDirectoryAdapter, RoomDirectoryAdapter } from './api-schemas.ts';
+import { getIsolateRouteLimiters, lookupWithMissGuard, type WorkerRouteLimiters } from './rate-limit.ts';
 
 export interface HtmlRewriterElement {
   remove(): void;
@@ -29,6 +31,10 @@ export interface V2AssetRouteDeps {
   readonly lobby?: Pick<LobbyDirectoryAdapter, 'getList'> | undefined;
   readonly ogPreviewsBucket?: R2BucketWithHead | undefined;
   readonly htmlRewriterFactory?: (() => HtmlRewriterLike) | undefined;
+  readonly isProd?: boolean | undefined;
+  readonly trustedClientIpHeader?: string | undefined;
+  readonly nowMs?: (() => number) | undefined;
+  readonly routeLimiters?: WorkerRouteLimiters | undefined;
 }
 
 type OgRouteKind = 'home' | 'join' | 'play';
@@ -101,7 +107,12 @@ async function roomHasLiveFrame(roomId: string, deps: V2AssetRouteDeps): Promise
   return false;
 }
 
-async function buildOgMetaBlock(requestUrl: URL, routeKind: OgRouteKind, deps: V2AssetRouteDeps): Promise<string> {
+async function buildOgMetaBlock(
+  requestUrl: URL,
+  routeKind: OgRouteKind,
+  deps: V2AssetRouteDeps,
+  requestHeaders?: Headers,
+): Promise<string> {
   const origin = requestUrl.origin;
   const rawRoom = requestUrl.searchParams.get('room');
   const idCheck = rawRoom ? RoomIdSchema.safeParse(rawRoom) : null;
@@ -112,8 +123,16 @@ async function buildOgMetaBlock(requestUrl: URL, routeKind: OgRouteKind, deps: V
 
   let view: RoomView | null = null;
   if (routeKind !== 'home' && roomId && deps.rooms) {
+    const rooms = deps.rooms;
+    const ip = extractClientIp(requestHeaders ?? new Headers(), Boolean(deps.isProd), deps.trustedClientIpHeader);
+    const limiters = deps.routeLimiters ?? getIsolateRouteLimiters();
+    const now = deps.nowMs ? deps.nowMs() : Date.now();
     try {
-      view = await deps.rooms.getRoomView(roomId);
+      const lookup = await lookupWithMissGuard(ip, now, limiters, async () => {
+        const fetched = await rooms.getRoomView(roomId);
+        return fetched && fetched.state !== 'closed' && fetched.listed && !fetched.hasPassword ? fetched : null;
+      });
+      view = lookup.ok ? lookup.view : null;
     } catch {
       view = null;
     }
@@ -145,18 +164,16 @@ async function buildOgMetaBlock(requestUrl: URL, routeKind: OgRouteKind, deps: V
 
   let ogTitle = 'kaillera-next';
   let ogDescription = 'Play retro games online with friends — no install needed';
-  if (view && roomId !== null && view.state !== 'closed' && (view.listed || view.hasPassword)) {
+  if (publicOpenRoom && view && roomId !== null) {
     const rawHost =
       view.seats.find((s) => s.pid === view.roomOwnerId)?.name ??
       view.seats.find((s) => s.pid !== null)?.name ??
       roomId;
-    const hostLabel = view.hasPassword ? roomId : sanitizeUserText(rawHost, 32) || roomId;
-    const rawGame = view.hasPassword
-      ? ''
-      : ((view.romSha256 ? findKnownRom(view.romSha256)?.game : null) ??
-        (view.romName ? sanitizeUserText(view.romName, 64) : null) ??
-        (view.gameId ? (GAME_FAMILY_NAMES.get(view.gameId) ?? sanitizeUserText(view.gameId, 64)) : ''));
-    const gameLabel = rawGame;
+    const hostLabel = sanitizeUserText(rawHost, 32) || roomId;
+    const gameLabel =
+      (view.romSha256 ? findKnownRom(view.romSha256)?.game : null) ??
+      (view.romName ? sanitizeUserText(view.romName, 64) : null) ??
+      (view.gameId ? (GAME_FAMILY_NAMES.get(view.gameId) ?? sanitizeUserText(view.gameId, 64)) : '');
     const lead = spectate ? `Come watch! ${hostLabel} is playing` : `Ready to fight? ${hostLabel} is waiting`;
     ogTitle = gameLabel ? `${lead} · ${gameLabel}` : lead;
     ogDescription = 'kaillera-next — play retro games online with friends';
@@ -183,6 +200,7 @@ export async function maybeRewriteOgHtml(
   requestUrl: URL,
   res: Response,
   deps: V2AssetRouteDeps,
+  requestHeaders?: Headers,
 ): Promise<Response> {
   const routeKind = matchOgRoute(requestUrl.pathname);
   if (!routeKind || res.status < 200 || res.status >= 300) return res;
@@ -194,7 +212,7 @@ export async function maybeRewriteOgHtml(
   }
   if (method !== 'GET') return res;
 
-  const metaBlock = await buildOgMetaBlock(requestUrl, routeKind, deps);
+  const metaBlock = await buildOgMetaBlock(requestUrl, routeKind, deps, requestHeaders);
   const factory = deps.htmlRewriterFactory ?? getDefaultRewriterFactory();
   if (factory) {
     const transformed = factory()
