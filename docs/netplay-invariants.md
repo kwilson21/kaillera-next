@@ -303,8 +303,7 @@ the replay endpoint save moved to the next `kn_pre_tick`, and the former
 removed (`RB-LIVE-MISMATCH` is retired and never emitted). A check worth
 having compares against something the replay did not produce; today that
 is the cross-peer comparisons: the desync detector, and the gameplay and
-game-state hashes in `tests/rb-two-player.mjs` (see "Which hash to trust"
-in CLAUDE.md for what each covers). The replay's inputs are checked
+game-state hashes in `tests/rb-two-player.mjs`. The replay's inputs are checked
 natively: `tests/rollback-native/test_stale_prediction_flag.py` holds that a replay runs a confirmed
 input's real value. The native runner's `--family arrivals --ring-reuse`
 schedules late inputs across observed prediction slots on their next turn of
@@ -348,7 +347,7 @@ to the `audio-empty`/`audio-silent` log so the analyzer can infer
 whether a cluster of audio-death events correlates with a recent
 rollback. RF6 Part B has shipped: `kn_reset_audio()` is called
 explicitly on each replay step in the restore path
-(`netplay-rollback.js` ~line 11441). The replay-step calls themselves
+(`netplay-rollback.js` ~line 13815). The replay-step calls themselves
 aren't visible in the RF6 Part A log — `resetAudioCalls` is zeroed at
 the end of replay before any `audio-empty`/`audio-silent` log can
 observe it — so that field only evidences resets on frames after
