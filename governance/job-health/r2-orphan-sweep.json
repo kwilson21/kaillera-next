@@ -2,7 +2,7 @@
   "job": "r2-orphan-sweep",
   "workflowFile": ".github/workflows/r2-orphan-sweep.yml",
   "lastConclusion": "success",
-  "lastSuccessAt": "2026-12-31T04:15:36Z",
-  "runId": "52976898910",
+  "lastSuccessAt": "2027-01-02T04:15:36Z",
+  "runId": "53290835438",
   "note": "Live Cloudflare R2 orphan sweep & retention checks succeeded."
 }
